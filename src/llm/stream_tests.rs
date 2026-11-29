@@ -1,5 +1,8 @@
 use super::*;
 use crate::llm::client::Terminal;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn test_llm_stream_channel_demuxes_thinking() {
@@ -436,4 +439,220 @@ fn test_finalize_helper_terminal_reasons_agree_on_payload() {
     assert!(aborted.tool_calls.is_empty());
     assert!(!aborted.is_success());
     assert_eq!(aborted.outcome, ReplyOutcome::Truncated);
+}
+
+// ── A provider-filtered reply is terminal in the turn driver ─────────────────────
+//
+// The reported regression, at the seam that used to multiply it: `chat_client_turn`
+// is where an "empty production" was nudged (`1 + 3` times) before the Manager added
+// its own `1 + 5` plan auto-nudges — 24 requests per turn, no output, and a spinner
+// that never stopped.
+
+/// The verbatim body the reported OpenAI-compatible backend answered with for
+/// **every** chat request: HTTP 200, `Content-Type: text/event-stream`, one frame
+/// whose delta is empty and whose `finish_reason` is the provider's filter marker,
+/// then the `[DONE]` sentinel.
+const CONTENT_FILTERED_SSE_BODY: &str =
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";
+
+/// Mount a mock backend that answers every chat request with `body` as an SSE
+/// stream — carrying the `text/event-stream` content type the reported backend
+/// sent — and hand back the request counter plus the decoded request bodies.
+///
+/// Counting idiom: an `Arc<AtomicUsize>` bumped inside the responder, the same
+/// idiom `client_tests.rs::sse_mock` uses (this file had no mock-server precedent).
+/// The bodies are kept because the transcript is handed to `chat_client_turn` **by
+/// value**, so the wire request is the only observable of what the driver actually
+/// sent: a nudge would append two messages and issue a second request.
+async fn counting_sse_mock(
+    server: &wiremock::MockServer,
+    body: String,
+) -> (Arc<AtomicUsize>, Arc<Mutex<Vec<serde_json::Value>>>) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, Request, ResponseTemplate};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with({
+            let calls = Arc::clone(&calls);
+            let bodies = Arc::clone(&bodies);
+            move |req: &Request| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&req.body) {
+                    bodies.lock().unwrap().push(parsed);
+                }
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream")
+                    .set_body_string(body.clone())
+            }
+        })
+        .mount(server)
+        .await;
+    (calls, bodies)
+}
+
+/// The reported turn, driven end to end: the driver must report the provider's
+/// filter on the error channel — typed, non-retryable, carrying the filtered
+/// payload — after **exactly one** request, with no nudge emitted and nothing
+/// appended to the transcript.
+#[tokio::test]
+async fn test_chat_client_turn_stops_on_a_content_filtered_reply() {
+    use crate::net::Retryable;
+
+    let server = wiremock::MockServer::start().await;
+    let (calls, bodies) = counting_sse_mock(&server, CONTENT_FILTERED_SSE_BODY.to_string()).await;
+
+    let client = ChatClient::new(server.uri(), "test-model".to_string());
+    let cfg = StreamConfig {
+        model: "test-model".to_string(),
+        ..StreamConfig::default()
+    };
+    let transcript = vec![Message::User {
+        content: "summarise the repository".to_string(),
+    }];
+    let mut sink = VecSink::default();
+
+    let err = chat_client_turn(&client, transcript.clone(), &cfg, &mut sink)
+        .await
+        .expect_err("a content_filter reply is terminal: it is reported, never nudged");
+
+    // 1. The failure is the typed `ChatError::Filtered`, not a generic turn error,
+    //    and it carries the reason the backend itself reported.
+    let chat_error = err
+        .downcast_ref::<ChatError>()
+        .unwrap_or_else(|| panic!("the driver must report `ChatError::Filtered`, got: {err:#}"));
+    let ChatError::Filtered {
+        finish_reason,
+        reply,
+    } = chat_error
+    else {
+        panic!("a filtered reply must never leave as another error class: {chat_error}");
+    };
+    assert_eq!(finish_reason, "content_filter");
+    assert!(
+        !chat_error.is_retryable(),
+        "the identical transcript can only be filtered again: a retry spends a request for nothing"
+    );
+
+    // 2. The payload that arrived before the filter travels with the error, and the
+    //    terminal vocabulary names the filter rather than a cut stream.
+    assert_eq!(reply.outcome, ReplyOutcome::Filtered);
+    assert_eq!(reply.cause, TerminalCause::ContentFilter);
+    assert_eq!(reply.finish_reason.as_deref(), Some("content_filter"));
+    assert!(
+        !reply.is_success(),
+        "a filtered reply carries no usable answer"
+    );
+
+    // 3. Exactly ONE request: no empty-production nudge, no re-send.
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a filtered reply must cost exactly one request per turn, not 1 + 3 nudges"
+    );
+
+    // 4. No empty-production nudge status was emitted. The exact string is pinned
+    //    (em dash, no trailing period) so a rewording cannot make this vacuous.
+    let nudges: Vec<&String> = sink
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::Status(text) if text.contains("empty production — nudge") => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        nudges.is_empty(),
+        "a filtered reply is not an empty production to nudge; got {nudges:?}"
+    );
+
+    // 5. The transcript handed to the call is unchanged: the single request carried
+    //    exactly the messages it was given. A nudge would have appended the empty
+    //    assistant turn plus the nudge notice and asked again.
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1, "one request, one recorded body");
+    let sent = bodies[0]["messages"]
+        .as_array()
+        .expect("the request body carries a messages array");
+    assert_eq!(
+        sent.len(),
+        1,
+        "the filtered turn must append nothing to the transcript; sent: {:?}",
+        bodies[0]["messages"]
+    );
+    assert_eq!(sent[0]["role"], "user");
+    assert_eq!(sent[0]["content"], "summarise the repository");
+    assert_eq!(
+        transcript.len(),
+        1,
+        "the caller's own transcript is untouched"
+    );
+}
+
+/// Control: the guard must not swallow normal empty replies. A completion the
+/// provider **did** finish — `finish_reason: "stop"`, no content, no tool calls —
+/// is still an empty production and still nudges to the `NudgePolicy` bound: 3
+/// nudges and therefore 4 requests, exactly as before the fix.
+#[tokio::test]
+async fn test_chat_client_turn_still_nudges_a_plain_empty_reply() {
+    let server = wiremock::MockServer::start().await;
+    let body = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{ "delta": {}, "finish_reason": "stop" }]
+        })
+    );
+    let (calls, _bodies) = counting_sse_mock(&server, body).await;
+
+    let client = ChatClient::new(server.uri(), "test-model".to_string());
+    let cfg = StreamConfig {
+        model: "test-model".to_string(),
+        ..StreamConfig::default()
+    };
+    let transcript = vec![Message::User {
+        content: "summarise the repository".to_string(),
+    }];
+    let mut sink = VecSink::default();
+
+    let msg = chat_client_turn(&client, transcript, &cfg, &mut sink)
+        .await
+        .expect("a plain empty reply is not a failure");
+    assert!(
+        matches!(
+            &msg,
+            Message::Assistant {
+                content,
+                tool_calls,
+                ..
+            } if content.is_none() && tool_calls.is_empty()
+        ),
+        "the driver hands back the empty assistant turn it gave up on, got {msg:?}"
+    );
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        4,
+        "1 initial request + 3 empty-production nudges: the pre-fix behaviour of a plain empty reply"
+    );
+
+    let nudges: Vec<&String> = sink
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::Status(text) if text.contains("empty production — nudge") => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        nudges,
+        vec![
+            "empty production — nudge 1/3",
+            "empty production — nudge 2/3",
+            "empty production — nudge 3/3",
+        ],
+        "an ordinary empty reply must still nudge exactly 3 times"
+    );
 }

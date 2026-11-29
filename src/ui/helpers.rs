@@ -3396,5 +3396,24 @@ mod tests {
             "connectivity"
         );
         assert_eq!(classify_llm_error(&anyhow::anyhow!("boom")), "unknown");
+        // …including the *typed* failures of other classes: the new type check must
+        // match `ChatError::Filtered` only, never the rest of the enum.
+        assert_eq!(
+            classify_llm_error(&anyhow::Error::new(
+                crate::llm::client::ChatError::Transport("connection reset".to_string())
+            )),
+            "connectivity",
+            "a transport failure must still be reported as a connectivity problem"
+        );
+        assert_eq!(
+            classify_llm_error(&anyhow::Error::new(
+                crate::llm::client::ChatError::HttpStatus {
+                    status: 503,
+                    body: "service unavailable".to_string(),
+                }
+            )),
+            "http",
+            "an HTTP status failure must still be reported as an HTTP problem"
+        );
     }
 }
