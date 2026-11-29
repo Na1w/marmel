@@ -366,6 +366,7 @@ The Ratatui TUI provides a responsive, multi-pane terminal interface:
   - **M4 (Split):** Comprehensive layout showing Transcript, Plan, and Workers simultaneously.
 - **Pane Toggles:** Show/hide the Plan pane with `Ctrl+P`, or Workers pane with `Ctrl+A`.
 - **Focus & Scrolling:** Navigate between panes using `Tab` / `Shift+Tab`. Scroll viewport content with `Up`/`Down` or `PageUp`/`PageDown`.
+- **Filtered Backend Replies:** When the backend ends a reply with a filtered `finish_reason` (such as `content_filter`) and returns no text or tool calls, Marmel makes no further requests for that turn. The reason is reported in the status line and logged, the spinner stops, and Marmel waits for your next input. The conversation history and the execution plan are left untouched, so you can retry the request or adjust your prompt.
 
 ### Keyboard Shortcuts
 
