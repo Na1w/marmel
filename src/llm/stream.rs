@@ -1,10 +1,19 @@
 //! Shared stream channel for both Manager and specialist turns.
+//!
+//! One terminal state is never retried, nudged or continued here: a reply the
+//! provider reported as **filtered** ([`ReplyOutcome::Filtered`], classified
+//! from `finish_reason: "content_filter"` in [`super::client`]). Re-sending the
+//! identical transcript can only be filtered again, so every driver in this
+//! module reports a filtered reply on the error channel
+//! ([`ChatError::Filtered`]) instead of treating it as an empty production to
+//! nudge. An ordinary empty reply (a genuine `stop` with no content and no tool
+//! calls) keeps nudging exactly as before.
 
 use crate::types::{ChatRequest, Message};
 use anyhow::Result;
 use std::future::Future;
 
-use super::client::{ChatClient, ReplyOutcome, StreamedReply, TerminalCause};
+use super::client::{ChatClient, ChatError, ReplyOutcome, StreamedReply, TerminalCause};
 use super::thinking::{
     DeltaKind, NudgePolicy, RecoveryAdjustment, ThinkingDemuxer, apply_recovery,
 };
@@ -362,6 +371,11 @@ impl<'a> TurnStreamHandler<'a> {
 }
 
 /// Drive one streamed turn through the shared channel and return the final assistant Message.
+///
+/// An empty production is nudged up to [`NudgePolicy`]'s bound, with one
+/// exception: a [`ReplyOutcome::Filtered`] reply is terminal. It is never
+/// nudged and never re-sent — it leaves on the error channel as
+/// [`ChatError::Filtered`], carrying the payload that arrived before the filter.
 pub async fn drive_streamed_turn<F, Fut, S>(
     mut chat: F,
     messages: Vec<Message>,
@@ -398,6 +412,25 @@ where
             DeltaKind::Content => sink.emit(StreamEvent::Content(text.to_string())),
             DeltaKind::Thinking => sink.emit(StreamEvent::Thinking(text.to_string())),
         });
+
+        // A filtered reply is terminal: the provider finished and said the
+        // answer was filtered, so the identical request can only be filtered
+        // again. It is returned before the nudge branches below are reached —
+        // zero nudges, zero re-sends — and nothing is appended to the
+        // transcript. The demux above already surfaced whatever arrived before
+        // the filter, so this costs the caller no visible output.
+        if reply.outcome == ReplyOutcome::Filtered {
+            tracing::warn!(
+                "LLM reply {} (finish_reason={}) — terminal, no usable answer: not nudged, not continued",
+                reply.outcome.as_str(),
+                reply.finish_reason.as_deref().unwrap_or("<none>"),
+            );
+            return Err(ChatError::Filtered {
+                finish_reason: reply.finish_reason.clone().unwrap_or_default(),
+                reply: Box::new(reply),
+            }
+            .into());
+        }
 
         let mut assistant = demux.into_message();
         if let Message::Assistant {
@@ -552,6 +585,12 @@ pub struct ResumableStreamOutput {
 
 /// Drives a resumable streaming chat call against `client`, supporting mid-flight pause,
 /// steering arbitration, and continuation prefill.
+///
+/// A [`ReplyOutcome::Filtered`] reply is terminal: it is never continued and
+/// never resumed. It arrives as `Ok` (the client hands the filtered payload
+/// back), so the fallback arm below never sees it, and the loop breaks before
+/// the pause/resume arm, leaving the outcome, the cause and the provider's
+/// `finish_reason` intact on the returned [`ResumableStreamOutput`].
 #[allow(clippy::too_many_arguments)]
 pub async fn chat_stream_resumable<S>(
     client: &ChatClient,
@@ -627,6 +666,22 @@ where
         bytes += reply.bytes;
         dropped_tool_calls += reply.dropped_tool_calls;
 
+        // A filtered reply is terminal and is never continued. It reached this
+        // point as `Ok` — the client hands the filtered payload back rather than
+        // dropping it — so the fallback arm above cannot see it, and breaking
+        // here keeps it out of the pause/resume arm below: the provider filtered
+        // this request and would filter the identical re-send again. The
+        // outcome, the cause and the provider's `finish_reason` all travel out
+        // unchanged on the `ResumableStreamOutput`.
+        if outcome == ReplyOutcome::Filtered {
+            tracing::warn!(
+                "LLM reply {} (finish_reason={}) — terminal, no usable answer: not continued, not resumed",
+                outcome.as_str(),
+                finish_reason.as_deref().unwrap_or("<none>"),
+            );
+            break;
+        }
+
         all_tool_calls.extend(reply.tool_calls);
 
         if let Some(user_input) = stream_handler.take_pause_request() {
@@ -699,6 +754,15 @@ where
     })
 }
 
+/// Drive one Manager/specialist turn: stream the reply, rescue tool calls from
+/// XML-in-content, and nudge an empty production up to [`NudgePolicy`]'s bound.
+///
+/// A [`ReplyOutcome::Filtered`] reply is the one terminal state that is never
+/// nudged: the provider filtered it, so the identical transcript would be
+/// filtered again. It returns [`ChatError::Filtered`] instead, carrying the
+/// payload that arrived before the filter, and appends nothing to the
+/// transcript — the Manager therefore sees a failure it can tell apart from an
+/// ordinary empty reply, which still nudges exactly as before.
 pub async fn chat_client_turn<S>(
     client: &ChatClient,
     messages: Vec<Message>,
@@ -780,6 +844,26 @@ where
             || sink.poll_control() == StreamControl::Abort
         {
             return Ok(assistant);
+        }
+
+        // A filtered reply is terminal: the provider finished and said the
+        // answer was filtered, so re-sending the identical transcript can only
+        // be filtered again. It is reported here — before *every* nudge branch
+        // below, so zero nudges and zero extra requests — and nothing is pushed
+        // onto the transcript, which keeps the filtered turn out of the history.
+        // The Manager therefore sees a failure it can tell apart from an
+        // ordinary empty reply instead of an empty answer it would auto-nudge.
+        if out.reply.outcome == ReplyOutcome::Filtered {
+            tracing::warn!(
+                "LLM reply {} (finish_reason={}) — terminal, no usable answer: not nudged, not continued",
+                out.reply.outcome.as_str(),
+                out.reply.finish_reason.as_deref().unwrap_or("<none>"),
+            );
+            return Err(ChatError::Filtered {
+                finish_reason: out.reply.finish_reason.clone().unwrap_or_default(),
+                reply: Box::new(out.reply),
+            }
+            .into());
         }
 
         let has_tools = match &assistant {
@@ -868,7 +952,9 @@ where
         }
 
         // Same honesty rule as the manager driver: an interrupted turn is not an
-        // empty production to be nudged, and its terminal state is surfaced.
+        // empty production to be nudged, and its terminal state is surfaced. A
+        // filtered reply never reaches this point — the guard above returned it
+        // as a terminal error — so a normal empty reply keeps nudging as before.
         if out.reply.outcome.is_interrupted() {
             sink.emit(StreamEvent::Status(format!(
                 "LLM reply {} after {} deltas — partial output, not a completed answer",
