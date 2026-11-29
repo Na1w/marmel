@@ -7,6 +7,7 @@ Working rules for AI agents and contributors in this repository (Rust, edition 2
 - Do all work on a new branch created from an up-to-date `main`. Never commit directly to `main`.
 - Branch names: `feature/<short-name>`, `fix/<short-name>` or `chore/<short-name>`.
 - Make small, focused commits with clear messages (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`).
+- In an execution plan each commit is its own task bullet (`- [ ] [t-xxx] … (coder)`); never fold a commit step into an implementation task's brief.
 - Never force-push shared branches, rewrite published history or skip hooks (`--no-verify`).
 
 ## What must never be committed

@@ -31,7 +31,7 @@ Every task in the plan is assigned to an archetype that best fits the scope of w
      - The plan MUST account for integration and merge steps: upon task completion (or as phase-concluding integration tasks), task branches are merged into the feature branch (`git merge --no-ff task/<task_id> -m "feat(<task_id>): ..."`), followed by removing the per-task worktree (`git worktree remove .worktrees/<task_id>`, `git branch -d task/<task_id>`, and `git worktree prune`).
      - Verification phases audit the integrated feature branch.
      - In all commits, agents MUST identify as `"Marmel Coder"` (`git -c user.name="Marmel Coder" -c user.email="coder@marmel.local"`).
-   - Break commits into their own fine-grained task bullets rather than folding them into implementation footnotes: one commit per completed coherent step, staging explicit paths and using conventional message prefixes, so history stays auditable per task.
+   - Every commit is its own fine-grained task bullet (`- [ ] [t-xxx] … (coder)`), never a footnote or a sentence folded into an implementation task's brief: one commit per completed coherent step, staging explicit paths and using conventional message prefixes, so history stays auditable per task. A commit task MUST NOT be merged into an implementation task's brief.
    - For brand-new projects the first phase MUST contain a task that runs `git init`, adds a `.gitignore` and makes the initial commit, so the project is under version control from the start.
    - Spell the git steps out inside the task briefs (`git -C <path>`, `--no-pager`, `git commit -m ...`), never commit `.marmel/`, and keep them as validate-able deliverables so each phase ends with a verifiable commit checkpoint.
 4. **PLAN FORMAT (MANDATORY):**

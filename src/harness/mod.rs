@@ -857,6 +857,26 @@ async fn dispatch_manager_async(
     }
 }
 
+/// May this caller author the execution plan through `create_plan`?
+///
+/// Plan authorship is neither a Manager privilege nor a blanket specialist grant: the
+/// caller must be the planner role **and** its registry entry must allow the tool
+/// ([`crate::orchestrator::caller_allows_tool`] → `SpecialistEntry::allows`). The
+/// registry check alone is not sufficient — the generalist namespace is `*` — so this
+/// mirrors [`crate::agents::runner::may_record_verdict`]: a wildcard allowlist never
+/// reaches plan authorship, and every other domain specialist stays refused.
+fn may_author_plan(caller: &ToolCaller) -> bool {
+    let Some(agent) = caller.agent() else {
+        return false;
+    };
+    agent == crate::agents::Agent::Planner
+        && crate::orchestrator::caller_allows_tool(
+            agent,
+            TOOL_CREATE_PLAN,
+            &crate::orchestrator::SpecialistRegistry::canonical(),
+        )
+}
+
 async fn dispatch_specialist_async(
     tool: &ToolInvocation,
     caller: ToolCaller,
@@ -864,10 +884,11 @@ async fn dispatch_specialist_async(
 ) -> Result<ToolResult, ToolError> {
     let name = tool.name.as_str();
     let caller_str = caller.role_name();
-    if matches!(
-        name,
-        TOOL_CREATE_PLAN | TOOL_PAUSE_SUBAGENT | TOOL_RESUME_SUBAGENT
-    ) {
+    // Worker control stays Manager-only for **every** specialist; plan authorship is
+    // admitted for the one role the registry names the tool for ([`may_author_plan`]).
+    if matches!(name, TOOL_PAUSE_SUBAGENT | TOOL_RESUME_SUBAGENT)
+        || (name == TOOL_CREATE_PLAN && !may_author_plan(&caller))
+    {
         return Err(ToolError::Forbidden {
             tool: name.to_string(),
             caller: caller_str,
@@ -938,6 +959,17 @@ async fn dispatch_specialist_async(
     // shared alias table, never on re-typed alias arms.
     let canon = canonical_dispatch_name(name);
     match canon {
+        TOOL_CREATE_PLAN => match tool
+            .arguments
+            .get("plan_markdown")
+            .or_else(|| tool.arguments.get("plan"))
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(md) => Box::pin(plan::write_plan_async(md)).await,
+            None => Ok(ToolResult::err(
+                "create_plan requires a `plan_markdown` or `plan` string argument",
+            )),
+        },
         TOOL_READ_FILE | TERMINAL_READ_FILE => fs::read_file(&tool.arguments),
         TOOL_WRITE_FILE | TERMINAL_WRITE_FILE => fs::write_file(&tool.arguments),
         TOOL_REPLACE | TERMINAL_REPLACE => fs::replace(&tool.arguments),
@@ -1290,10 +1322,11 @@ fn dispatch_specialist(
 ) -> Result<ToolResult, ToolError> {
     let name = tool.name.as_str();
     let caller_str = caller.role_name();
-    if matches!(
-        name,
-        TOOL_CREATE_PLAN | TOOL_PAUSE_SUBAGENT | TOOL_RESUME_SUBAGENT
-    ) {
+    // Same rule as `dispatch_specialist_async`: worker control stays Manager-only,
+    // `create_plan` follows the registry-gated planner authority.
+    if matches!(name, TOOL_PAUSE_SUBAGENT | TOOL_RESUME_SUBAGENT)
+        || (name == TOOL_CREATE_PLAN && !may_author_plan(&caller))
+    {
         return Err(ToolError::Forbidden {
             tool: name.to_string(),
             caller: caller_str,
@@ -1360,6 +1393,17 @@ fn dispatch_specialist(
     // Canonical spelling from the one shared alias table.
     let canon = canonical_dispatch_name(name);
     match canon {
+        TOOL_CREATE_PLAN => match tool
+            .arguments
+            .get("plan_markdown")
+            .or_else(|| tool.arguments.get("plan"))
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(md) => write_plan(md),
+            None => Ok(ToolResult::err(
+                "create_plan requires a `plan_markdown` or `plan` string argument",
+            )),
+        },
         TOOL_DELEGATE_TASK => crate::orchestrator::handle_delegate_task(&tool.arguments),
         TOOL_READ_FILE | TERMINAL_READ_FILE => fs::read_file(&tool.arguments),
         TOOL_REPLACE | TERMINAL_REPLACE => fs::replace(&tool.arguments),
@@ -1631,9 +1675,14 @@ mod tests {
             &token,
         ));
         assert!(res.is_ok());
-        let (approved, comments) = res.unwrap();
-        assert!(approved);
-        assert!(comments.contains("skipped"));
+        match res.unwrap() {
+            crate::agents::validation::PlanAuditOutcome::Approved { comments } => {
+                assert!(comments.contains("skipped"));
+            }
+            other => {
+                panic!("a disabled plan validation must leave the plan approved, got {other:?}")
+            }
+        }
     }
 
     #[test]
@@ -1645,6 +1694,47 @@ mod tests {
         let res = dispatch_for(&invocation, ToolCaller::Manager).unwrap();
         assert!(res.is_error);
         assert!(res.content.contains("requires a `plan` or `plan_markdown`"));
+    }
+
+    /// `create_plan` follows the registry-gated planner authority, not a blanket
+    /// specialist refusal: the planner's call reaches the handler (and reports the
+    /// missing plan text instead of a `Forbidden`), while every other specialist —
+    /// including the wildcard generalist — stays refused by the dispatch layer.
+    #[test]
+    fn test_harness_create_plan_admitted_for_planner_only() {
+        let invocation = ToolInvocation {
+            name: TOOL_CREATE_PLAN.to_string(),
+            arguments: serde_json::json!({}),
+        };
+        // No plan text is supplied, so the admitted call must fail on the argument
+        // check — never on the policy gate.
+        let planner = dispatch_for(
+            &invocation,
+            ToolCaller::Specialist(crate::agents::Agent::Planner),
+        )
+        .unwrap_or_else(|e| panic!("the planner must be admitted to create_plan: {e}"));
+        assert!(planner.is_error, "no plan text was supplied");
+        assert!(
+            planner
+                .content
+                .contains("create_plan requires a `plan_markdown` or `plan` string argument")
+        );
+
+        for agent in [
+            crate::agents::Agent::Coder,
+            crate::agents::Agent::Researcher,
+            crate::agents::Agent::Debugger,
+            crate::agents::Agent::Validator,
+            crate::agents::Agent::Generalist,
+        ] {
+            match dispatch_for(&invocation, ToolCaller::Specialist(agent)) {
+                Err(ToolError::Forbidden { tool, caller }) => {
+                    assert_eq!(tool, TOOL_CREATE_PLAN);
+                    assert_eq!(caller, agent.as_str());
+                }
+                other => panic!("{agent} must stay forbidden from create_plan, got {other:?}"),
+            }
+        }
     }
 
     #[test]
