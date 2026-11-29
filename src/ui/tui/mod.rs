@@ -121,9 +121,9 @@ pub(crate) const SPINNER_FRAMES: [char; 4] = ['-', '\\', '|', '/'];
 /// Two parts, both verbatim copies of reported traffic:
 ///
 /// * [`Self::category`] — the categorical cause the session loop reported
-///   (`helpers::classify_llm_error` produces the vocabulary: `http`, `connectivity`,
-///   `timeout`, `stream`, `unknown`; `System Error` is the transport/panic class).
-///   This is the half a one-line status can show.
+///   (`helpers::classify_llm_error` produces the vocabulary: `content_filter`, `http`,
+///   `connectivity`, `timeout`, `stream`, `unknown`; `System Error` is the
+///   transport/panic class). This is the half a one-line status can show.
 /// * [`Self::detail`] — the **whole** reported text, multi-line included. §7.4 keeps
 ///   only the first line in `status_line`; the buffer keeps all of it, which is what
 ///   makes the recall worth printing.

@@ -326,6 +326,145 @@ async fn test_ui_run_session_auto_nudges_when_plan_incomplete_capped_at_5() {
     );
 }
 
+/// The verbatim body the reported OpenAI-compatible backend answered with for
+/// **every** chat request: HTTP 200, `Content-Type: text/event-stream`, one frame
+/// whose delta is empty and whose `finish_reason` is the provider's filter marker,
+/// then the `[DONE]` sentinel.
+const CONTENT_FILTERED_SSE_BODY: &str =
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";
+
+/// The reported scenario end to end, at the Manager seam: an **unfinished**
+/// execution plan on disk plus a backend that answers every request with the
+/// provider's filter marker.
+///
+/// Before the fix this turn was nudged `(1 + 3)` times by the stream channel and
+/// then `(1 + 5)` times by the Manager's plan auto-nudge — 24 HTTP requests per
+/// turn, no output, and a spinner that never stopped. Now the turn costs exactly
+/// one request and returns to the user with the reason.
+///
+/// This lives in `tests/test_ui_session.rs` rather than `src/ui/session_tests.rs`
+/// because the plan auto-nudge and the round loop are only reachable through a
+/// real `run_session` over a `Plan` on disk: the harness here (`ScriptedRenderer`,
+/// `TEST_MUTEX`, `Plan::at`, `tempfile`) is exactly the one the neighbouring
+/// auto-nudge test uses, and the durable bundle is the only place the assembled
+/// history can be read back from.
+#[tokio::test]
+async fn test_ui_session_stops_a_filtered_turn_after_one_request() {
+    let _lock = TEST_MUTEX.lock().await;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with({
+            let calls = calls.clone();
+            move |_req: &wiremock::Request| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                // The reported body, for EVERY request.
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream")
+                    .set_body_string(CONTENT_FILTERED_SSE_BODY)
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let cfg = config_for_backend(&server.uri());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let plan = marmennill::manager::phase::Plan::at(tmp.path());
+    plan.create("# Plan\n- [ ] [t-001] incomplete task\n")
+        .expect("plan created");
+
+    // The plan file is the durable witness: a turn that planned, ticked, archived
+    // or re-dispatched anything would rewrite these bytes.
+    let plan_before = std::fs::read(plan.plan_path()).expect("plan bytes readable");
+
+    let manager = Arc::new(marmennill::orchestrator::OrchestratorManager::new(
+        marmennill::llm::ChatClient::new(&cfg.backend_url, "test-model"),
+        plan.clone(),
+        Arc::new(marmennill::harness::HarnessStats::new()),
+    ));
+    let mut renderer = ScriptedRenderer::new(vec!["start".to_string(), "/abort".to_string()]);
+
+    marmennill::ui::run_session(&cfg, &mut renderer, None, Some(manager))
+        .await
+        .expect("a filtered reply is a reported failure, never a session failure");
+
+    // 1. Exactly ONE chat request: no empty-production nudge, no plan auto-nudge.
+    let backend_calls = calls.load(Ordering::SeqCst);
+    assert_eq!(
+        backend_calls, 1,
+        "a filtered reply must stop the turn after one request (pre-fix: 24); \
+         the Manager must not re-ask with the identical transcript"
+    );
+
+    // 2. The plan file is byte-identical: nothing was planned, ticked or archived.
+    let plan_after = std::fs::read(plan.plan_path()).expect("plan still on disk");
+    assert_eq!(
+        plan_after, plan_before,
+        "a filtered turn must leave the execution plan untouched"
+    );
+
+    // 3. No tool was dispatched.
+    assert!(
+        !renderer
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::ToolCall(_))),
+        "a filtered turn must dispatch nothing; events: {:?}",
+        renderer.events
+    );
+
+    // 4. The user is told why, and that the turn is no longer waiting.
+    let status = renderer
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Status(text) => Some(text.clone()),
+            _ => None,
+        })
+        .find(|text| text.contains("content_filter") && text.contains("Ready"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the user must see the reason and a cleared spinner; events: {:?}",
+                renderer.events
+            )
+        });
+    assert_eq!(
+        status, "LLM error: content_filter (Ready)",
+        "the status line is the reason the backend reported, not a text-matched bucket"
+    );
+
+    // 5. The assembled history still carries its messages: nothing was appended by
+    //    the filtered turn, nothing was compacted, reset or trimmed. The committed
+    //    bundle member a `--resume` reads is the only place this transcript is
+    //    observable after the turn, so it is the witness.
+    let bundle = plan.session_bundle_path();
+    let durable = bundle_member(&bundle, marmennill::session::MANAGER_FILE);
+    let manager_file: serde_json::Value =
+        serde_json::from_str(&durable).expect("manager.json is JSON");
+    let messages = manager_file["section"]["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("manager.json carries a messages array; got: {durable}"));
+    assert_eq!(
+        messages.len(),
+        2,
+        "the history is exactly [system prompt, user goal]: the filtered turn appended \
+         nothing and nothing was compacted or reset; got: {durable}"
+    );
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "user");
+    assert!(
+        messages[1]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("start"),
+        "the user goal must still be the pinned second message; got: {durable}"
+    );
+}
+
 #[tokio::test]
 async fn rejected_model_pause_does_not_disable_plan_progress() {
     let _lock = TEST_MUTEX.lock().await;

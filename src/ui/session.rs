@@ -7,6 +7,7 @@ use super::bridge::{
 use super::helpers::*;
 use super::{Event, Renderer, SubagentDetail, UiRecord, UiTranscript};
 use crate::config::Config;
+use crate::llm::client::ChatError;
 use crate::llm::{ChatClient, StreamConfig, chat_client_turn};
 use crate::manager::context::{
     ABORTED_TOOL_RESULT, CompactionOutcome, ContextEngine, count_text_tokens, manager_wire_tools,
@@ -1942,6 +1943,22 @@ fn project_then_drain_delegation_events(
     drain_delegation_events_with_transcript(manager, renderer, subagents, ui_transcript);
 }
 
+/// The `finish_reason` a backend reported for a **filtered** reply, if the error
+/// chain carries [`ChatError::Filtered`]; `None` for every other failure.
+///
+/// This is the loop's single reader of that variant: a filtered reply is a
+/// terminal answer (`finish_reason: "content_filter"`) rather than a backend
+/// failure, so the round loop has to tell the two apart *by type* before it
+/// classifies anything. The value returned is the provider's own spelling,
+/// trimmed — the loop reports the reason it was given and never guesses which
+/// component applied the filter or what triggered it.
+fn filtered_finish_reason(err: &anyhow::Error) -> Option<&str> {
+    match err.downcast_ref::<ChatError>() {
+        Some(ChatError::Filtered { finish_reason, .. }) => Some(finish_reason.trim()),
+        _ => None,
+    }
+}
+
 /// Hand one UI event to the active renderer, folding in the panel state the event
 /// carries **before** it is handed over.
 ///
@@ -2642,6 +2659,40 @@ pub async fn run_session_with_bounds_report(
                     break;
                 }
                 Ok(Ok(m)) => m,
+                // ── Provider-filtered reply ───────────────────────────────────
+                // `finish_reason: "content_filter"` is a terminal reply, not a
+                // backend failure: `chat_client_turn` already declined to nudge or
+                // continue it and appended nothing, so this arm is the whole
+                // handling of the turn. It sits **before** the generic arm so a
+                // filtered reply can never fall into retry-shaped error reporting,
+                // and it breaks the round loop instead of asking again: one
+                // request, then back to the user. Nothing is appended to `ctx`,
+                // nothing is compacted, no rebirth advisory is injected, no plan is
+                // written and no tool is dispatched — the history the backend saw
+                // stays exactly as it was.
+                Ok(Err(e)) if filtered_finish_reason(&e).is_some() => {
+                    // The reason the backend itself reported, carried on
+                    // `ChatError::Filtered`. `classify_llm_error` is only the
+                    // fallback, so the label stays derived from the error instead
+                    // of being invented here.
+                    let finish_reason =
+                        filtered_finish_reason(&e).unwrap_or_else(|| classify_llm_error(&e));
+                    tracing::warn!(
+                        finish_reason = %finish_reason,
+                        "backend filtered the reply: stopping the Manager turn and waiting for input"
+                    );
+                    // `Event::Status` only — never `Event::Message`: the TUI appends
+                    // message payloads to `current_content`, which is one of the
+                    // spinner's inputs, so a message would leave the spinner
+                    // running. `(Ready)` clears the token wait, and the leading
+                    // `LLM error` spelling records the sticky error line, so the
+                    // user sees the reason without a fabricated reply.
+                    renderer.on_event(&Event::Status(format!(
+                        "LLM error: {finish_reason} (Ready)"
+                    )));
+                    renderer.flush()?;
+                    break;
+                }
                 Ok(Err(e)) => {
                     let category = classify_llm_error(&e);
                     tracing::warn!(

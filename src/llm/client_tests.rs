@@ -631,6 +631,153 @@ async fn test_completed_tool_call_stream_still_parses() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+/// The reported regression: a backend answers HTTP 200 with a body whose only
+/// frame carries `finish_reason: "content_filter"`, followed by `[DONE]`.
+///
+/// The trailing `[DONE]` makes the cause `Done`, so the classification must come
+/// from the `finish_reason` **string** — a guard keyed on the body ending would
+/// miss it and the reply would look like an ordinary empty completion (and be
+/// nudged and retried 24 times per turn). It is `Filtered`: terminal, no usable
+/// answer, not interrupted, never retried.
+#[tokio::test]
+async fn test_content_filter_finish_reason_is_filtered_and_never_retried() {
+    let server = MockServer::start().await;
+    let body = format!(
+        "data: {}\n\n",
+        serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{ "delta": {}, "finish_reason": "content_filter" }]
+        })
+    ) + DONE;
+    let calls = sse_mock(&server, body).await;
+
+    let client = ChatClient::new(server.uri(), "test-model".to_string());
+    let reply = client.chat(&request()).await.unwrap();
+
+    assert_eq!(
+        reply.outcome,
+        ReplyOutcome::Filtered,
+        "a filtered reply is never an empty completion"
+    );
+    assert_eq!(reply.cause, TerminalCause::ContentFilter);
+    assert_eq!(reply.finish_reason.as_deref(), Some("content_filter"));
+    assert!(
+        !reply.is_success(),
+        "a filtered reply carries no usable answer"
+    );
+    assert!(
+        !reply.outcome.is_interrupted(),
+        "nothing was cut: the provider finished and said why"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a filtered reply must never be re-sent: the same request would be filtered again"
+    );
+}
+
+/// The same classification when the body simply stops after the filter frame —
+/// there the cause is `FinishReason` (from `StreamEnd`), not `Done`. Both routes
+/// must land on `Filtered`, and neither may be retried.
+#[tokio::test]
+async fn test_content_filter_without_done_marker_is_filtered() {
+    let server = MockServer::start().await;
+    let body = format!(
+        "data: {}\n\n",
+        serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{ "delta": {}, "finish_reason": " Content_Filter " }]
+        })
+    );
+    let calls = sse_mock(&server, body).await;
+
+    let client = ChatClient::new(server.uri(), "test-model".to_string());
+    let reply = client.chat(&request()).await.unwrap();
+
+    assert_eq!(reply.outcome, ReplyOutcome::Filtered);
+    assert_eq!(reply.cause, TerminalCause::ContentFilter);
+    assert_eq!(reply.finish_reason.as_deref(), Some(" Content_Filter "));
+    assert!(!reply.is_success());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Partial payload before a filter is preserved: the classification decides that
+/// the reply is not an answer, it does not throw the accumulation away.
+#[tokio::test]
+async fn test_content_filter_keeps_the_partial_payload() {
+    let server = MockServer::start().await;
+    let body = content_chunk("partial ")
+        + &format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "id": "chatcmpl-1",
+                "choices": [{ "delta": {}, "finish_reason": "content_filter" }]
+            })
+        )
+        + DONE;
+    let calls = sse_mock(&server, body).await;
+
+    let client = ChatClient::new(server.uri(), "test-model".to_string());
+    let reply = client.chat(&request()).await.unwrap();
+
+    assert_eq!(reply.outcome, ReplyOutcome::Filtered);
+    assert_eq!(reply.content, "partial ");
+    assert!(!reply.is_success());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// The provider's filter marker is recognised after trimming and
+/// case-insensitively, and nothing else is.
+#[test]
+fn test_is_content_filter_only_matches_the_provider_marker() {
+    for filtered in [
+        "content_filter",
+        "CONTENT_FILTER",
+        "  content_filter\n",
+        "Content_Filter",
+    ] {
+        assert!(
+            is_content_filter(filtered),
+            "{filtered:?} must be recognised as the provider's filter marker"
+        );
+    }
+    for other in [
+        "stop",
+        "length",
+        "tool_calls",
+        "",
+        "content",
+        "content_filtered",
+    ] {
+        assert!(
+            !is_content_filter(other),
+            "{other:?} is not a filter marker and must keep its own cause"
+        );
+    }
+}
+
+/// A filtered reply is terminal on the error channel too: non-retryable, and it
+/// reports `Filtered` / `ContentFilter` so a downstream layer can tell it apart
+/// from a transport failure.
+#[test]
+fn test_filtered_error_is_terminal_and_non_retryable() {
+    let error = ChatError::Filtered {
+        finish_reason: "content_filter".to_string(),
+        reply: Box::new(StreamedReply::default()),
+    };
+
+    assert!(
+        !error.is_retryable(),
+        "the provider filtered this request: re-sending it can only be filtered again"
+    );
+    assert_eq!(error.terminal_outcome(), ReplyOutcome::Filtered);
+    assert_eq!(error.terminal_cause(), TerminalCause::ContentFilter);
+    assert!(
+        error.to_string().contains("content_filter"),
+        "the failure must name the observed reason, got: {error}"
+    );
+}
+
 /// (e) A cancellation that lands before a single response byte: an empty
 /// `Cancelled` reply — distinguishable from the genuine empty completion above —
 /// and no request is repeated.
