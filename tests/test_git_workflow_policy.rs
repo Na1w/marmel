@@ -39,6 +39,14 @@
 //!   the unit tests in `src/config.rs`; what is covered **here** is that a value out
 //!   of a `marmel.toml` on disk reaches the prompt, and that a file-level typo is
 //!   rejected by `load()` instead of quietly defaulting.
+//! * The reconciled prompt policy itself, read straight from the repository sources:
+//!   one commit-granularity rule stated identically in `prompts/planner.md`,
+//!   `prompts/system.md` and `AGENTS.md`, no surviving instruction to fold a commit
+//!   into an implementation task, and the Manager's ban on re-authoring a
+//!   `planner`-written plan —
+//!   [`every_policy_file_states_a_commit_as_its_own_task_bullet`],
+//!   [`no_policy_file_folds_a_commit_into_an_implementation_task`] and
+//!   [`the_manager_prompt_never_re_authors_a_planner_written_plan`].
 //!
 //! Deliberately **not** re-covered here: the per-unit renderings
 //! (`format_git_prompt_block`, `detect_git_workspace`, `git_prompt_block`, the
@@ -85,6 +93,38 @@ const REQUIRE_LINE: &str = "Isolated `git worktree` use is **REQUIRED**";
 const SKILL_BODY_MARKER: &str = "WORKTREE ISOLATION (PREFERRED)";
 /// Header line of the `## Git workspace state` fragment.
 const GIT_BLOCK_HEADER: &str = "## Git workspace state";
+
+/// The three files that must state the commit-granularity rule with one voice: the
+/// planner's own rules, the Manager's system prompt and the repository rules the
+/// agents themselves are handed.
+const POLICY_FILES: [&str; 3] = ["prompts/planner.md", "prompts/system.md", "AGENTS.md"];
+
+/// The bullet shape a commit task must take in an execution plan — a real checkbox
+/// task with a task id and a `(coder)` role hint, not a sentence in someone else's
+/// brief.
+const COMMIT_TASK_BULLET: &str = "`- [ ] [t-xxx] … (coder)`";
+
+/// The positive half of the reconciled rule, worded around a phrase all three policy
+/// files share so a reworded connective cannot silently split the rule again.
+const COMMIT_OWN_BULLET_RULE: &str = "commit is its own";
+
+/// The negative half of the same rule: what a commit must never be folded into.
+const NO_FOLD_INTO_BRIEF_RULE: &str = "into an implementation task's brief";
+
+/// Superseded phrasing that used to instruct folding a commit into an implementation
+/// task; the reconciled policy forbids it.
+const OLD_FOLD_INTO_TASK_PHRASING: &str = "put a commit step into each fine-grained plan task";
+
+/// The other superseded phrasing of the same contradiction.
+const OLD_FOLD_INTO_FOOTNOTE_PHRASING: &str = "folding them into implementation footnotes";
+
+/// The Manager-side half of the policy: authoring and granularity of a plan belong to
+/// the `planner` specialist alone.
+const NO_PLAN_RE_AUTHORING_RULE: &str =
+    "never re-author or re-granularise a plan the `planner` wrote";
+
+/// What the Manager does instead when its own `create_plan` call fails.
+const RE_DELEGATE_WITH_CRITIQUE_RULE: &str = "re-delegate to `planner` with the exact critique";
 
 // ---------------------------------------------------------------- fixture types
 
@@ -317,6 +357,23 @@ fn single_prompt(prompts: &[String]) -> &str {
         "a one-turn round sends exactly one system prompt"
     );
     prompts[0].as_str()
+}
+
+// ------------------------------------------------------ repository policy files
+
+/// Read one repository policy file, resolved against the crate root the test binary
+/// was built in — never the process cwd, never the user home.
+fn policy_file(relative: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("`{}` must be readable: {e}", path.display()))
+}
+
+/// Collapse every run of whitespace (newlines included) into a single space, so an
+/// assertion on a policy phrase survives a legitimate re-wrap of the markdown source
+/// while still failing if the phrase itself changes.
+fn collapsed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // -------------------------------------------------------------------- cases
@@ -685,5 +742,72 @@ fn an_unknown_value_in_a_config_file_is_rejected_by_the_loader() {
     assert!(
         message.contains("mostly_auto"),
         "the rejection must identify the rejected value, got: {message}"
+    );
+}
+
+/// The reconciled commit-granularity rule, pinned in the source of truth itself:
+/// `prompts/planner.md`, `prompts/system.md` and `AGENTS.md` must each say that a
+/// commit is its own fine-grained plan task bullet of the pinned shape, and that it
+/// is never folded into an implementation task's brief. Asserting on the shared
+/// fragments (not on a whole sentence) keeps a later legitimate rewording possible
+/// while making it impossible to drop the rule from one of the three files.
+#[test]
+fn every_policy_file_states_a_commit_as_its_own_task_bullet() {
+    for relative in POLICY_FILES {
+        let text = collapsed(&policy_file(relative));
+        assert!(
+            text.contains(COMMIT_OWN_BULLET_RULE),
+            "{relative} must state that a commit is its own plan task bullet, got:\n{text}"
+        );
+        assert!(
+            text.contains(COMMIT_TASK_BULLET),
+            "{relative} must pin the bullet shape `{COMMIT_TASK_BULLET}` of a commit task, \
+             got:\n{text}"
+        );
+        assert!(
+            text.contains(NO_FOLD_INTO_BRIEF_RULE),
+            "{relative} must forbid folding a commit {NO_FOLD_INTO_BRIEF_RULE}, got:\n{text}"
+        );
+    }
+}
+
+/// The contradiction that let the policy drift apart: none of the three files may
+/// carry either superseded instruction to fold a commit into an implementation task
+/// (or into its footnote), because that wording directly contradicts the rule the
+/// same files now state.
+#[test]
+fn no_policy_file_folds_a_commit_into_an_implementation_task() {
+    for relative in POLICY_FILES {
+        let text = collapsed(&policy_file(relative));
+        for superseded in [OLD_FOLD_INTO_TASK_PHRASING, OLD_FOLD_INTO_FOOTNOTE_PHRASING] {
+            assert!(
+                !text.contains(superseded),
+                "{relative} must not reinstate the superseded commit-folding instruction \
+                 `{superseded}`, got:\n{text}"
+            );
+        }
+    }
+}
+
+/// The Manager's half of the reconciled policy: it may never re-author or
+/// re-granularise a plan the `planner` wrote, and when its own `create_plan` call
+/// fails it re-delegates to `planner` with the exact critique instead of rewriting
+/// the plan itself.
+#[test]
+fn the_manager_prompt_never_re_authors_a_planner_written_plan() {
+    let text = collapsed(&policy_file("prompts/system.md"));
+    assert!(
+        text.contains(NO_PLAN_RE_AUTHORING_RULE),
+        "prompts/system.md must forbid the Manager to re-author a planner-written plan, \
+         got:\n{text}"
+    );
+    assert!(
+        text.contains("when `create_plan` fails"),
+        "prompts/system.md must tie the ban to a failing `create_plan` call, got:\n{text}"
+    );
+    assert!(
+        text.contains(RE_DELEGATE_WITH_CRITIQUE_RULE),
+        "prompts/system.md must send the Manager back to `planner` with the exact critique, \
+         got:\n{text}"
     );
 }
