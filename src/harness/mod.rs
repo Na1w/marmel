@@ -1675,9 +1675,14 @@ mod tests {
             &token,
         ));
         assert!(res.is_ok());
-        let (approved, comments) = res.unwrap();
-        assert!(approved);
-        assert!(comments.contains("skipped"));
+        match res.unwrap() {
+            crate::agents::validation::PlanAuditOutcome::Approved { comments } => {
+                assert!(comments.contains("skipped"));
+            }
+            other => {
+                panic!("a disabled plan validation must leave the plan approved, got {other:?}")
+            }
+        }
     }
 
     #[test]

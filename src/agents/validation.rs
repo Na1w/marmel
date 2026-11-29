@@ -580,11 +580,64 @@ async fn run_automated_validation_inner(
     }
 }
 
+/// The outcome of the plan-audit pass that guards `create_plan`.
+///
+/// Deliberately **not** [`ValidationOutcome`]: that type is the *deliverable*
+/// validator's vocabulary, where a missing verdict is a fail-closed rejection.
+/// The plan audit judges a plan, not a deliverable, so "the pass never recorded
+/// a verdict" is its own state — [`PlanAuditOutcome::Inconclusive`] — and is
+/// never collapsed into a rejection the caller would be told to "revise".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAuditOutcome {
+    /// The auditor recorded an approval; `comments` is its rationale.
+    Approved { comments: String },
+    /// The auditor recorded a rejection; `critique` is its actionable finding.
+    Rejected { critique: String },
+    /// The pass ended **without recording a verdict** (round or wall-clock
+    /// budget exhausted, or no `leave_verdict` call). `reason` is the bound that
+    /// ended the pass, not a finding about the plan.
+    Inconclusive { reason: String },
+}
+
+/// Map one finished plan-audit loop onto the three-state [`PlanAuditOutcome`].
+///
+/// Pure on purpose: this mapping is the only place that may turn a loop result
+/// into a plan-audit outcome, so the "exhaustion is not a rejection" rule is
+/// pinned by a unit test instead of an end-to-end LLM run. Cancellation is a
+/// failure, not a verdict, and stays an `Err`.
+fn plan_audit_outcome(result: FixLoopResult) -> anyhow::Result<PlanAuditOutcome> {
+    match result {
+        FixLoopResult::Verdict {
+            approved: true,
+            critique,
+        } => Ok(PlanAuditOutcome::Approved { comments: critique }),
+        FixLoopResult::Verdict {
+            approved: false,
+            critique,
+        } => Ok(PlanAuditOutcome::Rejected { critique }),
+        FixLoopResult::Exhausted { reason } => {
+            // The pass ran out of rounds or wall-clock budget without recording a
+            // verdict. That is not a judgement on the plan content, so it is
+            // reported as inconclusive — never as an auditor rejection.
+            tracing::warn!("plan audit ended without a recorded verdict: {reason}");
+            Ok(PlanAuditOutcome::Inconclusive { reason })
+        }
+        FixLoopResult::Aborted => {
+            // Cancellation is a failure, not a verdict: it never surfaces as a
+            // soft rejection an upstream caller could mistake for an auditor
+            // verdict.
+            Err(anyhow::anyhow!(
+                "Plan validation aborted by cancellation signal."
+            ))
+        }
+    }
+}
+
 pub(crate) async fn run_plan_validation(
     plan_markdown: &str,
     cfg: &crate::config::Config,
     token: &tokio_util::sync::CancellationToken,
-) -> anyhow::Result<(bool, String)> {
+) -> anyhow::Result<PlanAuditOutcome> {
     crate::orchestrator::CURRENT_WORKER_TOKEN
         .scope(
             token.clone(),
@@ -597,7 +650,7 @@ async fn run_plan_validation_inner(
     plan_markdown: &str,
     cfg: &crate::config::Config,
     token: &tokio_util::sync::CancellationToken,
-) -> anyhow::Result<(bool, String)> {
+) -> anyhow::Result<PlanAuditOutcome> {
     let planner_cfg = cfg.orchestration.specialists.get("planner");
     let validator_cfg = cfg.orchestration.specialists.get(Agent::Validator.as_str());
 
@@ -607,7 +660,9 @@ async fn run_plan_validation_inner(
         .unwrap_or(true);
 
     if !auto_validate_enabled {
-        return Ok((true, "Plan validation skipped (disabled).".to_string()));
+        return Ok(PlanAuditOutcome::Approved {
+            comments: "Plan validation skipped (disabled).".to_string(),
+        });
     }
 
     let validator_prompt = crate::agents::validator::VALIDATOR_PLANNER_ROLE_PROMPT;
@@ -759,21 +814,7 @@ async fn run_plan_validation_inner(
     )
     .await
     {
-        Ok(FixLoopResult::Verdict { approved, critique }) => Ok((approved, critique)),
-        Ok(FixLoopResult::Exhausted { reason }) => {
-            // Out of rounds / wall-clock budget without a verdict: fail closed,
-            // the plan is reported as NOT approved with the bound as critique.
-            tracing::warn!("plan audit exhausted its bounds: {reason}");
-            Ok((false, reason))
-        }
-        Ok(FixLoopResult::Aborted) => {
-            // Cancellation is a failure, not a verdict: it never surfaces as a
-            // soft rejection an upstream caller could mistake for an auditor
-            // verdict.
-            Err(anyhow::anyhow!(
-                "Plan validation aborted by cancellation signal."
-            ))
-        }
+        Ok(result) => plan_audit_outcome(result),
         Err(e) => Err(e),
     }
 }
@@ -1408,6 +1449,63 @@ mod tests {
                 .join("escape-validation.md")
                 .is_file(),
             "the planted fixture must be untouched"
+        );
+    }
+
+    /// The plan audit's three-state rule, pinned at the mapping that owns it: a
+    /// recorded verdict approves or rejects, an **exhausted** pass (out of rounds
+    /// or wall-clock budget, no `leave_verdict`) is inconclusive and must never be
+    /// reported as a rejection, and an abort is an error rather than a verdict.
+    #[test]
+    fn test_plan_audit_outcome_maps_exhaustion_to_inconclusive() {
+        let approved = plan_audit_outcome(FixLoopResult::Verdict {
+            approved: true,
+            critique: "plan is atomic and testable".to_string(),
+        })
+        .expect("a recorded approval is an outcome, not an error");
+        assert_eq!(
+            approved,
+            PlanAuditOutcome::Approved {
+                comments: "plan is atomic and testable".to_string()
+            }
+        );
+
+        let rejected = plan_audit_outcome(FixLoopResult::Verdict {
+            approved: false,
+            critique: "t-002 is a monolithic catch-all task".to_string(),
+        })
+        .expect("a recorded rejection is an outcome, not an error");
+        assert_eq!(
+            rejected,
+            PlanAuditOutcome::Rejected {
+                critique: "t-002 is a monolithic catch-all task".to_string()
+            }
+        );
+
+        let exhausted = plan_audit_outcome(FixLoopResult::Exhausted {
+            reason: "fix loop exhausted after 6 rounds".to_string(),
+        })
+        .expect("exhaustion is a state, not an error");
+        assert_eq!(
+            exhausted,
+            PlanAuditOutcome::Inconclusive {
+                reason: "fix loop exhausted after 6 rounds".to_string()
+            },
+            "a pass that recorded no verdict must never be reported as a rejection"
+        );
+        assert!(
+            !matches!(
+                exhausted,
+                PlanAuditOutcome::Rejected { .. } | PlanAuditOutcome::Approved { .. }
+            ),
+            "exhaustion is neither an approval nor a content rejection"
+        );
+
+        let aborted = plan_audit_outcome(FixLoopResult::Aborted);
+        let error = aborted.expect_err("cancellation is a failure, not a verdict");
+        assert!(
+            error.to_string().contains("aborted by cancellation"),
+            "the abort must stay distinguishable from a rejection: {error}"
         );
     }
 }

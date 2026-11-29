@@ -54,25 +54,35 @@ pub(crate) async fn write_plan_internal(
             )));
         }
         match crate::agents::validation::run_plan_validation(md, &cfg, &token).await {
-            Ok((approved, critique)) => {
-                if !approved {
-                    tracing::warn!("create_plan rejected by Strategic Plan Auditor: {critique}");
-                    if token.is_cancelled() {
-                        return Ok(ToolResult::err(format!(
-                            "Execution plan rejected by Strategic Plan Auditor:\n{critique}"
-                        )));
-                    }
+            Ok(crate::agents::validation::PlanAuditOutcome::Approved { comments }) => {
+                tracing::info!("create_plan approved by Strategic Plan Auditor: {comments}");
+            }
+            Ok(crate::agents::validation::PlanAuditOutcome::Rejected { critique }) => {
+                tracing::warn!("create_plan rejected by Strategic Plan Auditor: {critique}");
+                if token.is_cancelled() {
                     return Ok(ToolResult::err(format!(
-                        "Execution plan rejected by Strategic Plan Auditor:\n{critique}\n\nPlease revise the execution plan addressing the auditor's critique and call create_plan again."
+                        "Execution plan rejected by Strategic Plan Auditor:\n{critique}"
                     )));
                 }
-                tracing::info!("create_plan approved by Strategic Plan Auditor: {critique}");
+                return Ok(ToolResult::err(format!(
+                    "Execution plan rejected by Strategic Plan Auditor:\n{critique}\n\nPlease revise the execution plan addressing the auditor's critique and call create_plan again."
+                )));
+            }
+            Ok(crate::agents::validation::PlanAuditOutcome::Inconclusive { reason }) => {
+                // The audit pass ended on its own bounds without ever recording a
+                // verdict. That says nothing about the plan content, so the caller
+                // is told to retry instead of being told to "revise" a plan nobody
+                // judged. The plan stays unwritten (fail-closed acceptance).
+                tracing::warn!("create_plan plan audit ended without a verdict: {reason}");
+                return Ok(ToolResult::err(format!(
+                    "Execution plan audit did not complete: the Strategic Plan Auditor pass ended without recording a verdict ({reason}).\n\nThis is not a judgement on the plan content — the plan was never judged, and it has NOT been written. Please call create_plan again with the same plan. If the audit keeps exhausting its budget, split the plan into smaller phases with fewer, more atomic tasks so the auditor can finish within its bounds."
+                )));
             }
             Err(e) => {
                 let msg = e.to_string();
                 if token.is_cancelled() || msg.contains("aborted by cancellation") {
                     // Strict abort semantics: an aborted validation surfaces as
-                    // `Err`, never as an `Ok((false, …))` soft rejection. The abort
+                    // `Err`, never as an `Ok(false, …)` soft rejection. The abort
                     // is reported through the same auditor-rejection message.
                     tracing::warn!("create_plan aborted during plan validation: {msg}");
                     return Ok(ToolResult::err(format!(
