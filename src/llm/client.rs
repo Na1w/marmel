@@ -64,7 +64,9 @@ fn count_reply_tokens(
 /// This is the single terminal-state vocabulary for one LLM reply. It is carried
 /// on [`StreamedReply::outcome`] and is never inferred from the reply being
 /// empty: several providers legitimately answer with empty content plus a
-/// terminal `finish_reason`, which is [`ReplyOutcome::Complete`].
+/// terminal `finish_reason`, which is [`ReplyOutcome::Complete`]. The one
+/// `finish_reason` that is *not* a completion is the provider's own filter
+/// marker, which is [`ReplyOutcome::Filtered`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyOutcome {
     /// The stream reached a terminal marker: the SSE `[DONE]` sentinel or a
@@ -89,22 +91,40 @@ pub enum ReplyOutcome {
     /// `Err` arm of every public entry point); see
     /// [`ChatError::terminal_outcome`].
     Error,
+    /// The provider reported that it **filtered** the reply: its
+    /// `finish_reason` says `content_filter`. This is a terminal reply that
+    /// carries no usable answer, so it must **never** be retried and never be
+    /// nudged — the same request would be filtered again and the retry only
+    /// spends requests. Whatever content or reasoning text arrived before the
+    /// classification is preserved as-is; only the classification decides that
+    /// it is not an answer.
+    ///
+    /// Distinct from [`ReplyOutcome::Complete`] (a provider `finish_reason` is
+    /// *not* automatically a completion) and from [`ReplyOutcome::Truncated`]
+    /// (nothing was cut: the provider finished and said why). Marmel does not
+    /// know which component applied the filter.
+    Filtered,
 }
 
 impl ReplyOutcome {
     /// Whether this terminal state may be consumed as a model answer.
-    /// `Cancelled`, `Truncated` and `Error` are all `false` here.
+    /// `Cancelled`, `Truncated`, `Filtered` and `Error` are all `false` here.
     #[must_use]
     pub fn is_success(self) -> bool {
         matches!(self, ReplyOutcome::Complete)
     }
 
-    /// The complement of [`ReplyOutcome::is_success`]: the turn was interrupted,
-    /// so any content it carries is partial and must not be written to the
-    /// conversation as if the model had answered.
+    /// Whether the turn was **interrupted** — cut off before the provider was
+    /// done — so any content it carries is partial and must not be written to
+    /// the conversation as if the model had answered. True for
+    /// [`ReplyOutcome::Cancelled`] and [`ReplyOutcome::Truncated`].
+    ///
+    /// Deliberately **false** for [`ReplyOutcome::Filtered`]: nothing was cut,
+    /// the provider finished and reported a filter, so the reply is a terminal
+    /// outcome of its own rather than an interruption of a longer answer.
     #[must_use]
     pub fn is_interrupted(self) -> bool {
-        !self.is_success()
+        matches!(self, ReplyOutcome::Cancelled | ReplyOutcome::Truncated)
     }
 
     #[must_use]
@@ -114,6 +134,7 @@ impl ReplyOutcome {
             ReplyOutcome::Cancelled => "cancelled",
             ReplyOutcome::Truncated => "truncated",
             ReplyOutcome::Error => "error",
+            ReplyOutcome::Filtered => "filtered",
         }
     }
 }
@@ -125,6 +146,18 @@ pub enum TerminalCause {
     Done,
     /// The provider sent a terminal `finish_reason` and the body ended cleanly.
     FinishReason,
+    /// The provider reported a **filtered** reply through its own
+    /// `finish_reason` (`content_filter`). Marmel does not know which component
+    /// applied the filter — the backend, a proxy in front of it, or a provider
+    /// policy — only that the provider said the answer was filtered.
+    ///
+    /// Terminal and distinct from [`TerminalCause::FinishReason`]: that cause
+    /// means a (possibly empty) answer, this one means no usable answer at all,
+    /// so the reply is never retried or nudged. It is classified from the
+    /// `finish_reason` **string** ([`is_content_filter`]) rather than derived
+    /// from the body ending, because the reported body carries a trailing
+    /// `[DONE]` that would otherwise classify as [`TerminalCause::Done`].
+    ContentFilter,
     /// The caller's `on_delta` hook returned false (cancellation token,
     /// preemption, `cancel_all()`, sink abort, or a local stream guard).
     CallerAbort,
@@ -147,12 +180,14 @@ pub enum TerminalCause {
 
 impl TerminalCause {
     /// The terminal state this cause maps to. Caller-initiated stops are
-    /// `Cancelled`; anything the provider or the transport left unfinished is
-    /// `Truncated`; a failure that delivered nothing is `Error`.
+    /// `Cancelled`; a provider-reported filter is the terminal `Filtered` state;
+    /// anything the provider or the transport left unfinished is `Truncated`; a
+    /// failure that delivered nothing is `Error`.
     #[must_use]
     pub const fn outcome(self) -> ReplyOutcome {
         match self {
             TerminalCause::Done | TerminalCause::FinishReason => ReplyOutcome::Complete,
+            TerminalCause::ContentFilter => ReplyOutcome::Filtered,
             TerminalCause::CallerAbort => ReplyOutcome::Cancelled,
             TerminalCause::StreamEnd | TerminalCause::Transport | TerminalCause::Watchdog => {
                 ReplyOutcome::Truncated
@@ -168,6 +203,11 @@ impl TerminalCause {
 /// cause that produced it, the provider's `finish_reason` when one was seen, and
 /// whether the "LLM reply completed" info lines are emitted (only the full-read
 /// path emits them).
+///
+/// [`TerminalCause::ContentFilter`] is the one cause that is **not** derived from
+/// the body ending: it is classified from the provider's `finish_reason` string
+/// by [`is_content_filter`] and then carried here, where
+/// [`TerminalCause::outcome`] turns it into [`ReplyOutcome::Filtered`].
 #[derive(Debug, Clone)]
 pub(crate) struct Terminal {
     pub(crate) outcome: ReplyOutcome,
@@ -187,6 +227,16 @@ impl Terminal {
     }
 }
 
+/// Whether a provider `finish_reason` says the reply was filtered.
+///
+/// Compared after trimming and ASCII-case-insensitively: providers spell the
+/// value `content_filter`, and a stray case or whitespace difference must never
+/// turn a filtered reply back into an empty-looking completion. This is the only
+/// place the provider's filter marker is recognised.
+fn is_content_filter(finish_reason: &str) -> bool {
+    finish_reason.trim().eq_ignore_ascii_case("content_filter")
+}
+
 /// A single fully-assembled assistant reply chunk sequence.
 #[derive(Debug, Clone)]
 pub struct StreamedReply {
@@ -195,13 +245,17 @@ pub struct StreamedReply {
     pub raw: String,
     pub tool_calls: Vec<crate::types::ToolCall>,
     /// Why the stream ended. Only [`ReplyOutcome::Complete`] may be treated as
-    /// an answer; a default-constructed reply is `Truncated`, never `Complete`.
+    /// an answer, and a [`ReplyOutcome::Filtered`] reply is terminal: it carries
+    /// no usable answer, so it is never retried and never nudged; a
+    /// default-constructed reply is `Truncated`, never `Complete`.
     pub outcome: ReplyOutcome,
     /// Which cause produced [`StreamedReply::outcome`](ReplyOutcome).
     pub cause: TerminalCause,
     /// The provider's terminal `finish_reason` when the stream reported one
-    /// (`stop`, `length`, `tool_calls`, …); `None` when it never got that far.
-    /// This is what separates a genuine empty completion from a cut stream.
+    /// (`stop`, `length`, `tool_calls`, `content_filter`, …); `None` when it
+    /// never got that far. This is what separates a genuine empty completion
+    /// from a cut stream, and `content_filter` is what makes a reply
+    /// [`ReplyOutcome::Filtered`].
     pub finish_reason: Option<String>,
     /// Deltas already handed to the caller's `on_delta` hook before termination.
     /// Once this is non-zero the same request must never be re-sent.
@@ -235,7 +289,7 @@ impl Default for StreamedReply {
 
 impl StreamedReply {
     /// Whether this reply may be consumed as a model answer. `false` for
-    /// `Cancelled`, `Truncated` and `Error` terminals.
+    /// `Cancelled`, `Truncated`, `Filtered` and `Error` terminals.
     #[must_use]
     pub fn is_success(&self) -> bool {
         self.outcome.is_success()
@@ -429,25 +483,44 @@ pub(crate) enum ChatError {
         /// Verdict captured at construction, remediation included.
         reason: String,
     },
+    /// The provider reported that it **filtered** the reply
+    /// (`finish_reason: "content_filter"`). Terminal in every direction: no
+    /// retry (the same request would be filtered again), no nudge, no
+    /// empty-completion path.
+    ///
+    /// The partial accumulation is carried along rather than discarded — the
+    /// classification governs retry and termination, never the payload — and
+    /// [`ChatClient::chat_stream`] hands it back to the caller as a
+    /// [`ReplyOutcome::Filtered`] reply.
+    #[error("backend filtered the reply: finish_reason={finish_reason}")]
+    Filtered {
+        /// The provider's own `finish_reason` value, exactly as observed.
+        finish_reason: String,
+        /// Whatever the stream had assembled when the filter was classified.
+        reply: Box<StreamedReply>,
+    },
 }
 
 impl crate::net::Retryable for ChatError {
     /// Retryable classes: transient HTTP statuses (503/429/502/504), watchdog
     /// timeouts, transport failures and SSE stream errors — all only while
-    /// nothing has reached the caller yet. Three classes are terminal:
+    /// nothing has reached the caller yet. Four classes are terminal:
     /// [`ChatError::Interrupted`] (deltas were already delivered, so a new
     /// attempt of the same request would duplicate output),
     /// [`ChatError::QueueTimeout`] (the queue bound already expired — retrying
     /// here would re-enter the queue, double-spend the wait budget and let this
-    /// call leapfrog the sessions already in line) and
+    /// call leapfrog the sessions already in line),
     /// [`ChatError::TrustStore`] (no HTTP client exists in this process: the
     /// verdict was taken once at construction, so re-attempting can only fail in
-    /// exactly the same way).
+    /// exactly the same way) and [`ChatError::Filtered`] (the provider itself
+    /// reported that the reply was filtered: re-sending the identical request
+    /// can only be filtered again, so a retry spends a request for nothing).
     fn is_retryable(&self) -> bool {
         match self {
             ChatError::Interrupted { .. }
             | ChatError::QueueTimeout { .. }
-            | ChatError::TrustStore { .. } => false,
+            | ChatError::TrustStore { .. }
+            | ChatError::Filtered { .. } => false,
             ChatError::HttpStatus { status, .. } => matches!(status, 503 | 429 | 502 | 504),
             ChatError::InitialTimeout
             | ChatError::StallTimeout
@@ -461,11 +534,13 @@ impl crate::net::Retryable for ChatError {
 impl ChatError {
     /// The terminal state this failure leaves the turn in: `Truncated` when the
     /// caller had already received deltas (the partial reply is attached to the
-    /// variant), otherwise `Error` — nothing was delivered, and the error
-    /// channel is what carries the failure.
+    /// variant), `Filtered` when the provider reported a filtered reply, and
+    /// otherwise `Error` — nothing was delivered, and the error channel is what
+    /// carries the failure.
     pub(crate) fn terminal_outcome(&self) -> ReplyOutcome {
         match self {
             ChatError::Interrupted { .. } => ReplyOutcome::Truncated,
+            ChatError::Filtered { .. } => ReplyOutcome::Filtered,
             // Includes `QueueTimeout` and `TrustStore`: the request was never
             // sent, so there is no partially delivered stream to truncate.
             _ => ReplyOutcome::Error,
@@ -481,6 +556,9 @@ impl ChatError {
             }
             // The queue bound is not a stream watchdog: no stream existed.
             ChatError::QueueTimeout { .. } => TerminalCause::QueueTimeout,
+            // The provider finished and said the answer was filtered: not a
+            // transport failure and not a cut stream.
+            ChatError::Filtered { .. } => TerminalCause::ContentFilter,
             // A missing trust store is a transport failure in the broad sense:
             // no client exists to speak the protocol at all, so it belongs to
             // the same cause class as `Transport` rather than a new one.
@@ -795,6 +873,9 @@ impl ChatClient {
     ///   the call was cancelled while it was still waiting for a slot;
     /// * [`ReplyOutcome::Truncated`] — the stream ended without a terminal
     ///   marker, or failed after deltas had already been delivered;
+    /// * [`ReplyOutcome::Filtered`] — the provider reported a filtered reply
+    ///   (`finish_reason: "content_filter"`): terminal, no usable answer, and
+    ///   never retried;
     /// * [`ReplyOutcome::Error`] — the attempt failed before anything was
     ///   delivered, or no concurrency slot became free within the queue bound,
     ///   which is the `Err` arm of this call.
@@ -886,6 +967,13 @@ impl ChatClient {
             // Deltas had already reached the caller: the attempt terminated as
             // `Truncated` with its partial accumulation instead of being re-sent.
             Err(ChatError::Interrupted { reply, .. }) => {
+                pool::mark_backend_healthy(&self.backend_url);
+                Ok(*reply)
+            }
+            // The provider itself reported a filtered reply: the attempt is
+            // terminal and was never retried, and the partial accumulation is
+            // handed back as a `Filtered` reply instead of being dropped.
+            Err(ChatError::Filtered { reply, .. }) => {
                 pool::mark_backend_healthy(&self.backend_url);
                 Ok(*reply)
             }
@@ -1400,12 +1488,48 @@ impl ChatClient {
         } else if terminal.cause == TerminalCause::StreamEnd && state.finish_reason.is_some() {
             terminal = Terminal::from_cause(TerminalCause::FinishReason, true);
         }
+        // A provider that reports `content_filter` delivered no usable answer:
+        // that is a terminal state of its own, never an empty completion.
+        //
+        // Keyed on the `finish_reason` **string** and deliberately not on the
+        // body ending: the reported body sends `[DONE]` *after* the filter frame,
+        // so the cause is already `Done` and a guard that only widened the
+        // `StreamEnd` branch above would miss it. The override is limited to the
+        // causes that mean "the provider finished" (`Done`, `FinishReason`,
+        // `StreamEnd`), so a caller abort, a watchdog cut or a transport failure
+        // keeps its own cause and its own behaviour.
+        let provider_finished = matches!(
+            terminal.cause,
+            TerminalCause::StreamEnd | TerminalCause::Done | TerminalCause::FinishReason
+        );
+        if provider_finished
+            && let Some(finish_reason) = state.finish_reason.as_deref()
+            && is_content_filter(finish_reason)
+        {
+            tracing::warn!(
+                "LLM backend reported finish_reason={finish_reason} — the reply carries no usable answer; terminating as {} (never retried, never nudged)",
+                ReplyOutcome::Filtered.as_str(),
+            );
+            terminal = Terminal::from_cause(TerminalCause::ContentFilter, true);
+        }
         terminal.finish_reason = state.finish_reason.take();
 
         let reply =
             state
                 .into_accumulator()
                 .finalize(&url, &req_body.model, req_start, terminal, progress);
+
+        // A filtered reply is terminal and carries no usable answer: it ends the
+        // attempt here, on the error channel, so the shared retry owner sees a
+        // non-retryable failure and sends no second request. The accumulation is
+        // not discarded — it travels with the error and `chat_stream` hands it
+        // back as a `Filtered` reply, exactly like a mid-stream interruption.
+        if reply.outcome == ReplyOutcome::Filtered {
+            return Err(ChatError::Filtered {
+                finish_reason: reply.finish_reason.clone().unwrap_or_default(),
+                reply: Box::new(reply),
+            });
+        }
 
         match read {
             Ok(()) => Ok(reply),
@@ -1471,8 +1595,10 @@ impl ReplyAccumulator {
     /// `finish_reason` when one was seen. Its `log_summary` flag keeps the one
     /// behavioural difference between the call sites explicit: only the fully-read
     /// path emits the "LLM reply completed" / per-tool-call info lines. Every
-    /// interrupted terminal logs a `warn!` instead — it must never look like a
-    /// completed answer.
+    /// **interrupted** terminal (`Cancelled`, `Truncated`) logs a `warn!` instead —
+    /// it must never look like a completed answer — while a `Filtered` terminal is
+    /// summarised at `info!` level: it was already reported once as a `warn!` when
+    /// it was classified, and nothing about it was cut short.
     pub(crate) fn finalize(
         self,
         url: &str,
@@ -1505,7 +1631,7 @@ impl ReplyAccumulator {
                     );
                 }
             }
-        } else {
+        } else if terminal.outcome.is_interrupted() {
             tracing::warn!(
                 "LLM reply {} (cause {:?}): {} content chars, {} reasoning chars, {} deltas already delivered, {} unfinished tool-call fragment(s) dropped, finish_reason={} — partial output, not an answer",
                 terminal.outcome.as_str(),
@@ -1514,6 +1640,18 @@ impl ReplyAccumulator {
                 self.reasoning.len(),
                 progress.deltas(),
                 dropped_tool_calls,
+                terminal.finish_reason.as_deref().unwrap_or("<none>"),
+            );
+        } else {
+            // Filtered: terminal, nothing was cut, and the classification site
+            // already emitted the one warn naming the provider's reason.
+            tracing::info!(
+                "LLM reply {} (cause {:?}): {} content chars, {} reasoning chars, {} deltas delivered, finish_reason={} — terminal, no usable answer, not retried",
+                terminal.outcome.as_str(),
+                terminal.cause,
+                self.content.len(),
+                self.reasoning.len(),
+                progress.deltas(),
                 terminal.finish_reason.as_deref().unwrap_or("<none>"),
             );
         }
