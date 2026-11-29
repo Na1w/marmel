@@ -226,6 +226,7 @@ Marmel loads the first configuration file found from this list (files are not me
 | `reasoning_effort` | _unset_ | Optional reasoning-effort hint forwarded to backend (`none`, `minimal`, `low`, `medium`, `high`). |
 | `preserve_thinking` | `true` | Retain thinking blocks in the session transcript. |
 | `command_timeout_secs` | `60` | Timeout in seconds for a single `run_command` invocation (clamped to `1..=300`). |
+| `manager_turn_hard_cap_secs` | `10800` | Absolute wall-clock bound for one Manager turn — the model request plus the tool calls in its response, so a `delegate_task` call keeps the turn open while the specialist works (clamped to `600..=604800`, always finite). Raise it when a legitimate delegation needs longer; the separate 600 s idle watchdog stays fixed, and hitting this bound reports the reason and cancels in-flight work. |
 | `sandbox_disabled` | `false` | Disable the command sandbox (`true` runs unsandboxed; Landlock on Linux, Seatbelt on macOS). |
 | `sandbox_extra_readonly_paths` | `[]` | Additional absolute paths granted read+execute access in the sandbox. |
 | `enable_xml_rescue` | `true` | Attempt to parse pseudo-XML tool calls when a model emits malformed JSON. |
