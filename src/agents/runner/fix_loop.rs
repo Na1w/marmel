@@ -5,11 +5,17 @@
 //! not be read as an authoritative rejection.
 //!
 //! One run is bounded twice: an iteration cap ([`MAX_FIX_LOOP_ROUNDS`]) and a
-//! wall-clock deadline ([`FIX_LOOP_IDLE_LIMIT_SECS`] / [`FIX_LOOP_HARD_CAP_SECS`])
-//! enforced by the crate's [`TurnWatchdog`] / [`DeadlineKind`] machinery, with the
-//! idle window fed by observable progress (a completed tool call, an injected
-//! steering notice). The Manager turn bound [`crate::manager::r#loop::MAX_TURNS`]
-//! does not count these inner rounds. Hitting either bound returns
+//! wall-clock deadline enforced by the crate's [`TurnWatchdog`] /
+//! [`DeadlineKind`] machinery. The idle window is the crate's fixed turn
+//! watchdog ([`FIX_LOOP_IDLE_LIMIT_SECS`] = [`TURN_WATCHDOG_SECS`], deliberately
+//! not configurable) and the absolute hard cap is **derived from the effective
+//! Manager turn cap** (`manager_turn_hard_cap_secs`) by
+//! [`resolve_fix_loop_hard_cap_secs`], floored at [`FIX_LOOP_HARD_CAP_SECS`]: a
+//! raised Manager cap lengthens the loop instead of silently truncating it, and a
+//! lowered one is never outlived. The idle window is fed by observable progress
+//! (a completed tool call, an injected steering notice). The Manager turn bound
+//! [`crate::manager::r#loop::MAX_TURNS`] does not count these inner rounds.
+//! Hitting either bound returns
 //! [`FixLoopResult::Exhausted`] with an explicit reason — never a silent success.
 //! Fail closed on a missing verdict: after the three verdict reminders, a
 //! validator that never called `leave_verdict` gets `approved = false` with a
@@ -98,11 +104,84 @@ pub fn repetition_intervention_fallback() -> String {
 /// ([`TURN_WATCHDOG_SECS`]) so there is exactly one wall-clock vocabulary.
 pub const FIX_LOOP_IDLE_LIMIT_SECS: u64 = TURN_WATCHDOG_SECS;
 
-/// Absolute wall-clock bound of one fix-loop run, progress or not. It must stay
-/// **strictly inside** the enclosing Manager turn hard cap
-/// ([`TURN_HARD_CAP_SECS`]) so the fix loop can never outlive the turn that
-/// owns it.
+/// **Floor and default** of the absolute wall-clock bound of one fix-loop run,
+/// progress or not — not the value a run actually gets.
+///
+/// The effective bound is resolved from the enclosing Manager turn's cap by
+/// [`resolve_fix_loop_hard_cap_secs`]: the configurable
+/// `manager_turn_hard_cap_secs` (see
+/// [`crate::config::active_manager_turn_hard_cap_secs`], default
+/// [`TURN_HARD_CAP_SECS`]) divided by six, clamped to this floor and kept
+/// strictly inside the Manager cap. At the default Manager cap the resolved value
+/// is exactly this constant (10800 / 6 = 1800), so an unset key changes nothing.
 pub const FIX_LOOP_HARD_CAP_SECS: u64 = 30 * 60;
+
+/// The Manager turn hard cap the enclosing turn actually runs under, in seconds.
+///
+/// [`crate::config::active_manager_turn_hard_cap_secs`] is the single source of
+/// truth: it already clamps a configured `manager_turn_hard_cap_secs` into
+/// [`crate::config::MIN_MANAGER_TURN_HARD_CAP_SECS`]..=
+/// [`crate::config::MAX_MANAGER_TURN_HARD_CAP_SECS`] (logging any clamp) and
+/// falls back to [`crate::config::DEFAULT_MANAGER_TURN_HARD_CAP_SECS`] when no
+/// config is active.
+///
+/// Read only by [`FixLoopBounds::new`]; [`FixLoopBounds::at`] stays the fully
+/// injectable seam and never touches process-global config.
+fn effective_manager_cap_secs() -> u64 {
+    crate::config::active_manager_turn_hard_cap_secs()
+}
+
+/// Resolve the absolute wall-clock bound of one fix-loop run from the effective
+/// Manager turn hard cap (`manager_cap_secs`), in seconds.
+///
+/// Pure and **total**: defined for every `u64`, no overflow, no panic, never `0`.
+///
+/// ```text
+/// FIX_LOOP_HARD_CAP_SECS
+///     .max(manager_cap_secs / 6)
+///     .min(manager_cap_secs.saturating_sub(1))
+///     .max(1)
+/// ```
+///
+/// Each term carries one documented guarantee:
+///
+/// - **`/ 6` — today's exact relationship.** The default Manager cap is 10800 s
+///   and 10800 / 6 = 1800 = [`FIX_LOOP_HARD_CAP_SECS`], so an unset
+///   `manager_turn_hard_cap_secs` resolves to precisely the constant it replaces:
+///   nothing changes for existing users. A raised cap scales the fix loop with it
+///   (a 12 h turn gives the loop 2 h instead of the old 30 min).
+/// - **[`FIX_LOOP_HARD_CAP_SECS`] is the floor.** A *lowered* Manager cap must not
+///   starve the fix loop of all its budget: the loop always gets at least 30 min
+///   of its own, which is the pre-existing behaviour for every cap up to 10800 s.
+/// - **`.min(manager_cap_secs - 1)` — the invariant.** The fix loop "can never
+///   outlive the turn that drives it" for **every** input, not just for the
+///   default: the resolved bound stays strictly below the Manager cap even when the
+///   floor would otherwise exceed it (e.g. 600 → 599). `saturating_sub` keeps the
+///   subtraction defined at `0`.
+/// - **`.max(1)` — totality.** The result is never `0`, so a degenerate
+///   `manager_cap_secs` of `0` or `1` cannot produce an already-expired deadline
+///   (`0`) and the whole function stays total.
+///
+/// Boundary values (computed by this exact expression):
+///
+/// | `manager_cap_secs` | resolved | why |
+/// |--------------------|----------|-----|
+/// | `0`                | `1`      | floor → 1800, capped at 0, `.max(1)` |
+/// | `1`                | `1`      | floor → 1800, capped at 0, `.max(1)` |
+/// | `2`                | `1`      | floor → 1800, capped at 1 |
+/// | `599`              | `598`    | floor → 1800, capped at 598 |
+/// | `600`              | `599`    | `600 / 6 = 100` floored to 1800, capped at 599 |
+/// | `1800`             | `1799`   | `1800 / 6 = 300` floored to 1800, capped at 1799 |
+/// | `10800` (default)  | `1800`   | `10800 / 6 = 1800` = [`FIX_LOOP_HARD_CAP_SECS`] |
+/// | `43200` (12 h)     | `7200`   | `43200 / 6 = 7200`, inside the cap |
+/// | `604800` (7 d max) | `100800` | `604800 / 6 = 100800`, inside the cap |
+/// | `u64::MAX`         | `3074457345618258602` | `u64::MAX / 6`, inside the cap |
+pub fn resolve_fix_loop_hard_cap_secs(manager_cap_secs: u64) -> u64 {
+    FIX_LOOP_HARD_CAP_SECS
+        .max(manager_cap_secs / 6)
+        .min(manager_cap_secs.saturating_sub(1))
+        .max(1)
+}
 
 /// The iteration + wall-clock bounds of one [`run_fix_loop`] run.
 ///
@@ -125,13 +204,22 @@ impl Default for FixLoopBounds {
 }
 
 impl FixLoopBounds {
-    /// Arm bounds with the crate-default wall-clock limits.
+    /// Arm bounds with the wall-clock limits the enclosing Manager turn actually
+    /// runs under.
+    ///
+    /// The idle window is the fixed turn watchdog
+    /// ([`FIX_LOOP_IDLE_LIMIT_SECS`]) and the hard cap is resolved from the
+    /// effective `manager_turn_hard_cap_secs` by
+    /// [`resolve_fix_loop_hard_cap_secs`] — a raised Manager cap must not truncate
+    /// legitimate validator work at the old constant, and a lowered one must not be
+    /// outlived. [`FixLoopBounds::at`] stays the fully injectable test seam and
+    /// never reads config.
     pub fn new(max_rounds: usize) -> Self {
         Self::at(
             std::time::Instant::now(),
             max_rounds,
             Duration::from_secs(FIX_LOOP_IDLE_LIMIT_SECS),
-            Duration::from_secs(FIX_LOOP_HARD_CAP_SECS),
+            Duration::from_secs(resolve_fix_loop_hard_cap_secs(effective_manager_cap_secs())),
         )
     }
 
@@ -158,6 +246,14 @@ impl FixLoopBounds {
     /// The iteration cap itself, for reason strings and tests.
     pub fn max_rounds(&self) -> usize {
         self.max_rounds
+    }
+
+    /// The absolute wall-clock bound this run is armed with, for reason strings
+    /// and tests: [`FIX_LOOP_HARD_CAP_SECS`] at the default Manager cap, otherwise
+    /// the value [`resolve_fix_loop_hard_cap_secs`] derives from
+    /// `manager_turn_hard_cap_secs`.
+    pub fn hard_limit(&self) -> Duration {
+        self.hard_limit
     }
 
     /// Which wall-clock bound the run has blown (`None` = still inside both).
@@ -1668,7 +1764,7 @@ mod tests {
     use super::{
         FIX_LOOP_HARD_CAP_SECS, FIX_LOOP_IDLE_LIMIT_SECS, FixLoopBounds, FixLoopResult, LoopParams,
         MAX_FIX_LOOP_ROUNDS, VERDICT_REMINDERS, fix_loop_call_context, register_loop_worker,
-        run_fix_loop,
+        resolve_fix_loop_hard_cap_secs, run_fix_loop,
     };
     use crate::agents::Agent;
     use crate::agents::validation::NO_EXPLICIT_APPROVAL_REASON;
@@ -1918,6 +2014,19 @@ mod tests {
             fix_loop_hard_cap < turn_hard_cap,
             "a fix loop must not be able to outlive the turn that owns it \
              ({fix_loop_hard_cap}s vs {turn_hard_cap}s)"
+        );
+        // The constant is the *floor/default*: at the default Manager cap the
+        // resolved bound must be exactly that constant, so an unset
+        // `manager_turn_hard_cap_secs` changes nothing.
+        assert_eq!(
+            resolve_fix_loop_hard_cap_secs(turn_hard_cap),
+            fix_loop_hard_cap,
+            "at the default Manager cap ({turn_hard_cap}s) the fix loop must resolve \
+             to the documented {fix_loop_hard_cap}s"
+        );
+        assert!(
+            resolve_fix_loop_hard_cap_secs(turn_hard_cap) < turn_hard_cap,
+            "the resolved bound must stay strictly inside the Manager cap it derives from"
         );
 
         let start = Instant::now();
@@ -2783,6 +2892,141 @@ mod tests {
             assert!(
                 verdict.is_none(),
                 "no approval may be invented for {id:?} (got {verdict:?})"
+            );
+        }
+    }
+
+    // ── The hard cap follows the effective Manager turn cap ──
+
+    /// Install a config as the process-global active config for the rest of the
+    /// test and restore what was there before on drop.
+    ///
+    /// This is the same idiom as `config::tests::ActiveConfigTestGuard` (which is
+    /// private to that module): `ACTIVE_CONFIG` is process-global and libtest runs
+    /// tests concurrently, so the guard holds the crate's
+    /// [`crate::config::sandbox_env_test_lock`] for the whole test — without it a
+    /// sibling test could replace or clear the config between `set_active` and the
+    /// assertion. Exactly one such guard per test: the lock is not reentrant.
+    struct ActiveConfigTestGuard {
+        /// Dropped after `Drop::drop` runs, so the lock is held while the previous
+        /// config is restored.
+        _serial: std::sync::MutexGuard<'static, ()>,
+        previous: Option<Config>,
+    }
+
+    impl ActiveConfigTestGuard {
+        fn install(cfg: Config) -> Self {
+            let serial = crate::config::sandbox_env_test_lock();
+            let previous = crate::config::get_active();
+            crate::config::set_active(cfg);
+            Self {
+                _serial: serial,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for ActiveConfigTestGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(cfg) => crate::config::set_active(cfg),
+                None => crate::config::clear_active(),
+            }
+        }
+    }
+
+    /// The resolver is pure and total, and its documented boundary table is the
+    /// code's actual behaviour: it tracks the effective Manager cap, never reaches
+    /// or exceeds it, and never returns `0`.
+    #[test]
+    fn resolve_fix_loop_hard_cap_secs_tracks_the_manager_cap_within_bounds() {
+        // (effective Manager cap, resolved fix-loop hard cap) — the exact table
+        // documented on `resolve_fix_loop_hard_cap_secs`.
+        let table: [(u64, u64); 10] = [
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (599, 598),
+            (600, 599),
+            (1_800, 1_799),
+            (10_800, FIX_LOOP_HARD_CAP_SECS),
+            (43_200, 7_200),
+            (604_800, 100_800),
+            (u64::MAX, u64::MAX / 6),
+        ];
+        for (manager_cap, expected) in table {
+            let resolved = resolve_fix_loop_hard_cap_secs(manager_cap);
+            assert_eq!(
+                resolved, expected,
+                "a {manager_cap}s Manager cap must resolve to {expected}s, got {resolved}s"
+            );
+            assert!(
+                resolved >= 1,
+                "the resolver must be total and non-zero (input {manager_cap}s, got {resolved}s)"
+            );
+            if manager_cap >= 2 {
+                assert!(
+                    resolved < manager_cap,
+                    "the fix loop must never outlive the turn that drives it \
+                     ({resolved}s vs {manager_cap}s)"
+                );
+            }
+        }
+        // The default relationship is the whole point of the `1/6` ratio: an unset
+        // `manager_turn_hard_cap_secs` keeps today's 30 minutes exactly.
+        assert_eq!(
+            resolve_fix_loop_hard_cap_secs(crate::config::DEFAULT_MANAGER_TURN_HARD_CAP_SECS),
+            FIX_LOOP_HARD_CAP_SECS,
+            "the default Manager cap must resolve to the unchanged 30-minute bound"
+        );
+        // A raised cap must lengthen the loop rather than truncate it at 30 min.
+        assert!(
+            resolve_fix_loop_hard_cap_secs(43_200) > FIX_LOOP_HARD_CAP_SECS,
+            "a 12 h Manager cap must give the fix loop more than the old 30 minutes"
+        );
+    }
+
+    /// `FixLoopBounds::new` reads the **effective** `manager_turn_hard_cap_secs`,
+    /// while `FixLoopBounds::at` stays the injectable seam that ignores config.
+    #[test]
+    fn fix_loop_bounds_new_follows_the_configured_manager_turn_hard_cap() {
+        {
+            let _guard = ActiveConfigTestGuard::install(Config {
+                manager_turn_hard_cap_secs: 43_200,
+                ..Config::default()
+            });
+            let raised = FixLoopBounds::new(MAX_FIX_LOOP_ROUNDS);
+            assert_eq!(
+                raised.hard_limit(),
+                Duration::from_secs(7_200),
+                "a 12 h Manager cap must arm the fix loop with 12 h / 6 = 2 h"
+            );
+            assert_eq!(
+                raised.hard_limit(),
+                Duration::from_secs(resolve_fix_loop_hard_cap_secs(43_200)),
+                "`new` must arm exactly what the resolver derives from the active config"
+            );
+            // The injected seam must not consult the process-global config.
+            let injected = FixLoopBounds::at(
+                Instant::now(),
+                MAX_FIX_LOOP_ROUNDS,
+                Duration::from_secs(FIX_LOOP_IDLE_LIMIT_SECS),
+                Duration::from_secs(1_000),
+            );
+            assert_eq!(
+                injected.hard_limit(),
+                Duration::from_secs(1_000),
+                "`at` is the test seam: it must keep the hard limit it was given"
+            );
+        }
+
+        // A default config keeps today's exact relationship: 10800 / 6 = 1800.
+        {
+            let _guard = ActiveConfigTestGuard::install(Config::default());
+            assert_eq!(
+                FixLoopBounds::new(MAX_FIX_LOOP_ROUNDS).hard_limit(),
+                Duration::from_secs(FIX_LOOP_HARD_CAP_SECS),
+                "the default config must arm the fix loop with the documented 30 minutes"
             );
         }
     }
