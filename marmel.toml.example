@@ -45,6 +45,16 @@ max_thinking_tokens = 32768
 # Valid range 1..=300; an out-of-range value is logged and clamped into that range.
 command_timeout_secs = 60
 
+# Absolute wall-clock bound (seconds) on ONE Manager turn: the model request plus
+# the tool calls in its response, so a `delegate_task` call keeps the turn open
+# while the specialist works. Raise it when a legitimate delegation needs longer.
+# Valid range 600..=604800 (10 minutes to 7 days); an out-of-range value is logged
+# and clamped into that range, and the bound is always finite — there is no
+# "unlimited" value. Separate from the fixed 600 s idle watchdog, which stops
+# stalled turns. When this bound is hit, the reason is reported and in-flight work
+# is cancelled.
+manager_turn_hard_cap_secs = 10800
+
 # Set to true to run commands WITHOUT the sandbox (Landlock on Linux, a Seatbelt/
 # SBPL profile that Marmel enforces itself on macOS) — the default is false
 # (fail-closed: commands are sandboxed), and `true` always logs an attributable

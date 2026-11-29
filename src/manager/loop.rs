@@ -11,8 +11,10 @@
 //!
 //! * the 100-turn cap below bounds the Manager turn loop in `src/ui/session.rs`;
 //! * the 600 s idle watchdog below is enforced **in the live session loop**
-//!   (`src/ui/session.rs::run_session_with_bounds`) together with an absolute
-//!   per-turn hard cap;
+//!   (`src/ui/session.rs::run_session_with_bounds`) and is deliberately **not**
+//!   configurable, together with an absolute per-turn hard cap that **is**
+//!   configurable (`manager_turn_hard_cap_secs`) and defaults to
+//!   [`TURN_HARD_CAP_SECS`];
 //! * the read/write split below decides whether a batch of tool calls may be
 //!   dispatched concurrently;
 //! * [`FailureBudget`] is the per-session repeated-failure accounting the live
@@ -41,13 +43,25 @@ pub const MAX_TURNS: usize = 100;
 /// in-flight backend call.
 pub const TURN_WATCHDOG_SECS: u64 = 600;
 
-/// Absolute wall-clock bound for **one** turn, in seconds, regardless of how
-/// much progress it reports.
+/// **Default** absolute wall-clock bound for **one** turn, in seconds,
+/// regardless of how much progress it reports.
 ///
 /// This is the backstop that makes an infinite turn impossible: a turn made of
 /// many *individually* legitimate delegations (each up to tens of minutes) can
 /// keep the [`TURN_WATCHDOG_SECS`] idle window refreshed forever. Deliberately
-/// generous and config-independent — it is a runaway guard, not a UX timeout.
+/// generous — it is a runaway guard, not a UX timeout.
+///
+/// It is the **default only**, not the effective bound. The bound the live loop
+/// actually applies comes from the `manager_turn_hard_cap_secs` config key,
+/// resolved through [`crate::config::effective_manager_turn_hard_cap_secs`] /
+/// [`crate::config::active_manager_turn_hard_cap_secs`] and clamped into
+/// [`crate::config::MIN_MANAGER_TURN_HARD_CAP_SECS`]..=
+/// [`crate::config::MAX_MANAGER_TURN_HARD_CAP_SECS`] (10 minutes … 7 days).
+/// The configured value is still a runaway guard, not an escape hatch: it is
+/// always finite and there is deliberately no "unlimited" setting.
+///
+/// Mirrors [`crate::config::DEFAULT_MANAGER_TURN_HARD_CAP_SECS`] — what an unset
+/// key resolves to — and must stay equal to it (pinned by a test below).
 pub const TURN_HARD_CAP_SECS: u64 = 3 * 60 * 60;
 
 /// How many failures of the same task/tool call are tolerated inside one
@@ -70,8 +84,14 @@ pub fn is_read_tool(name: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeadlineKind {
     /// No observable progress for [`TURN_WATCHDOG_SECS`] worth of idle time.
+    ///
+    /// This bound is fixed: unlike the hard cap it has no config key, because a
+    /// stalled turn is a fault rather than a matter of taste.
     Stalled,
     /// The absolute per-turn bound was reached even though the turn was busy.
+    ///
+    /// The bound is configurable (`manager_turn_hard_cap_secs`), defaulting to
+    /// [`TURN_HARD_CAP_SECS`].
     HardCap,
 }
 
@@ -86,6 +106,12 @@ impl DeadlineKind {
 
     /// User-visible reason. Wording is deliberately explicit: the turn was cut
     /// off by a bound, not by the user, and in-flight work was cancelled.
+    ///
+    /// The hard-cap reason names the config key that raises the bound, but it
+    /// must never contain the literal phrase "hard cap":
+    /// `crate::ui::session::BoundStopReason::label()` classifies a deadline by
+    /// that substring, so introducing it would silently relabel every turn
+    /// deadline as a "turn hard cap".
     pub fn describe(self, idle_limit: Duration, hard_limit: Duration) -> String {
         match self {
             DeadlineKind::Stalled => format!(
@@ -94,7 +120,7 @@ impl DeadlineKind {
                 idle_limit.as_secs()
             ),
             DeadlineKind::HardCap => format!(
-                "turn deadline: this turn exceeded its {}s wall-clock bound — turn aborted and in-flight work cancelled",
+                "turn deadline: this turn exceeded its {}s wall-clock bound — turn aborted and in-flight work cancelled (raise it with `manager_turn_hard_cap_secs` in marmel.toml)",
                 hard_limit.as_secs()
             ),
         }
@@ -343,14 +369,53 @@ mod tests {
 
     /// The 600 s idle watchdog is paired with an absolute per-turn cap, so a turn
     /// that keeps reporting progress still ends at the hard cap.
+    ///
+    /// The hard cap is now only the **default** applied when
+    /// `manager_turn_hard_cap_secs` is unset, so the constant is pinned both
+    /// against its literal value and against the config default it mirrors: the
+    /// two can never drift apart.
     #[test]
     fn turn_wall_clock_bounds_are_declared() {
         assert_eq!(TURN_WATCHDOG_SECS, 600);
         assert_eq!(TURN_HARD_CAP_SECS, 3 * 60 * 60);
+        assert_eq!(
+            TURN_HARD_CAP_SECS,
+            crate::config::DEFAULT_MANAGER_TURN_HARD_CAP_SECS
+        );
+        assert!(
+            (crate::config::MIN_MANAGER_TURN_HARD_CAP_SECS
+                ..=crate::config::MAX_MANAGER_TURN_HARD_CAP_SECS)
+                .contains(&TURN_HARD_CAP_SECS)
+        );
         let hard_cap = Duration::from_secs(TURN_HARD_CAP_SECS);
         let watchdog = Duration::from_secs(TURN_WATCHDOG_SECS);
         assert!(hard_cap > watchdog);
         assert_eq!(TASK_FAILURE_ESCALATION_THRESHOLD, 2);
+    }
+
+    /// The hard-cap reason reports the limit that was **applied**, not the
+    /// default constant, and points the operator at the key that raises it.
+    #[test]
+    fn hard_cap_reason_reports_the_applied_limit_and_names_the_config_key() {
+        let reason = DeadlineKind::HardCap
+            .describe(Duration::from_secs(600), Duration::from_secs(6 * 60 * 60));
+        assert!(reason.contains("21600s"), "{reason}");
+        assert!(!reason.contains("10800s"), "{reason}");
+        assert!(reason.contains("turn deadline"), "{reason}");
+        assert!(reason.contains("wall-clock bound"), "{reason}");
+        assert!(reason.contains("in-flight work cancelled"), "{reason}");
+        assert!(reason.contains("manager_turn_hard_cap_secs"), "{reason}");
+        // `BoundStopReason::label()` classifies a deadline by this substring, so
+        // the reason must never contain it (`src/ui/session.rs`).
+        assert!(!reason.contains("hard cap"), "{reason}");
+    }
+
+    /// `DeadlineKind::label()` is a stable tag: status lines, debug logs and
+    /// `BoundStopReason::label()` all match on these exact strings.
+    #[test]
+    fn deadline_kind_labels_are_byte_stable() {
+        assert_eq!(DeadlineKind::HardCap.label(), "turn deadline");
+        assert_eq!(DeadlineKind::Stalled.label(), "stalled turn");
     }
 
     // ---- TurnWatchdog -----------------------------------------------------

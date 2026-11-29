@@ -126,6 +126,19 @@ fn config_for_backend(backend: &str) -> Config {
     }
 }
 
+/// A `Config` whose Manager turn hard cap is `secs` and whose other keys keep
+/// their defaults.
+///
+/// Set by struct update rather than through a TOML file so the caller cannot
+/// depend on the config search path: `SessionBounds::from_config` reads the field
+/// straight off the struct, which is exactly the value production resolves.
+fn config_with_turn_hard_cap_secs(secs: u64) -> Config {
+    Config {
+        manager_turn_hard_cap_secs: secs,
+        ..Config::default()
+    }
+}
+
 /// A canned OpenAI-style SSE completion body (one valid assistant reply).
 fn completion_sse(text: &str) -> String {
     format!(
@@ -3408,5 +3421,172 @@ async fn test_ui_session_clean_finish_reports_no_stop_reason() {
         }),
         "a clean finish must not claim a turn-cap exit; events: {:?}",
         renderer.events
+    );
+}
+
+// ── The configured Manager turn hard cap ────────────────────────────────────────
+//
+// `manager_turn_hard_cap_secs` is the only user-facing half of `SessionBounds`.
+// The guards below pin both ends of the path such a value travels:
+//
+//   * `SessionBounds::from_config` derives the bound the live loop applies (and
+//     `run_session` really passes that, pinned by the source guard), and
+//   * `DeadlineKind::HardCap::describe` names *that* bound in the reason the
+//     operator is shown, under the unchanged machine-readable stop code.
+//
+// All of it is hermetic — a `Config` value in, a rendered reason out: no backend,
+// no home directory and no wall-clock wait. The real teardown at a configured cap
+// cannot be exercised here at all: the clamp floor is 600 s, so an end-to-end
+// version of these assertions would have to sit idle for ten minutes.
+
+/// A configured cap is the bound the live loop applies, and the reason the
+/// operator is shown names *that* bound — not the 10800 s default.
+#[test]
+fn test_configured_turn_hard_cap_reaches_the_deadline_reason() {
+    use std::time::Duration;
+
+    let cfg = config_with_turn_hard_cap_secs(7_200);
+    let bounds = marmennill::ui::session::SessionBounds::from_config(&cfg);
+
+    assert_eq!(
+        bounds.turn_hard_cap,
+        Duration::from_secs(7_200),
+        "`manager_turn_hard_cap_secs = 7200` must be the hard cap the session runs on"
+    );
+    assert_eq!(
+        bounds.turn_idle,
+        Duration::from_secs(600),
+        "the idle watchdog is deliberately not configurable: a configured hard cap \
+         must leave it at 600 s"
+    );
+
+    let kind = marmennill::manager::r#loop::DeadlineKind::HardCap;
+    let reason = kind.describe(bounds.turn_idle, bounds.turn_hard_cap);
+
+    assert!(
+        reason.contains("7200s"),
+        "the deadline reason must name the configured bound (7200s): {reason:?}"
+    );
+    assert!(
+        !reason.contains("10800s"),
+        "the deadline reason must not name the 10800 s default when the config says \
+         7200: {reason:?}"
+    );
+    assert!(
+        reason.contains("in-flight work cancelled"),
+        "the configured-cap reason must still say the in-flight work was cancelled: \
+         {reason:?}"
+    );
+    assert!(
+        reason.contains("manager_turn_hard_cap_secs"),
+        "the reason must name the key that raises the bound: {reason:?}"
+    );
+
+    // The stable machine-readable code does not move with the wording: a caller or
+    // a journaled line can still classify the exit without parsing prose.
+    let stop = marmennill::ui::session::BoundStopReason::Deadline {
+        kind,
+        text: reason.clone(),
+    };
+    assert_eq!(
+        stop.code(),
+        "turn_hard_cap",
+        "a hard-cap stop must keep the `turn_hard_cap` code regardless of the \
+         configured bound (stop: {stop:?})"
+    );
+}
+
+/// An out-of-range cap is clamped on the live path, never applied literally: a
+/// 0 s bound would abort every turn before it could make any progress.
+#[test]
+fn test_zero_turn_hard_cap_clamps_through_the_live_path() {
+    use std::time::Duration;
+
+    let bounds =
+        marmennill::ui::session::SessionBounds::from_config(&config_with_turn_hard_cap_secs(0));
+
+    assert_eq!(
+        bounds.turn_hard_cap,
+        Duration::from_secs(600),
+        "a 0 s cap must clamp up to the documented 600 s minimum, never be applied as 0"
+    );
+    assert_ne!(
+        bounds.turn_hard_cap,
+        Duration::ZERO,
+        "a zero hard cap would kill every turn instantly"
+    );
+    assert_eq!(
+        bounds.turn_hard_cap,
+        Duration::from_secs(marmennill::config::MIN_MANAGER_TURN_HARD_CAP_SECS),
+        "the clamp floor must be the documented minimum"
+    );
+    assert_ne!(
+        bounds.turn_hard_cap,
+        Duration::from_secs(marmennill::config::DEFAULT_MANAGER_TURN_HARD_CAP_SECS),
+        "an out-of-range value clamps to the minimum, not to the default"
+    );
+
+    // The clamped bound — not the raw configured 0 — is what the operator is told.
+    let reason = marmennill::manager::r#loop::DeadlineKind::HardCap
+        .describe(bounds.turn_idle, bounds.turn_hard_cap);
+    assert!(
+        reason.contains("600s"),
+        "the reason must name the clamped bound (600s): {reason:?}"
+    );
+    assert!(
+        !reason.contains("10800s"),
+        "a clamped value must not fall back to the 10800 s default: {reason:?}"
+    );
+}
+
+/// Wiring guard for the production entry point: `run_session` must apply the
+/// bounds derived from `cfg` (never the constant `SessionBounds::default()`),
+/// and the injectable `run_session_with_bounds` seam must survive — it is the
+/// only way the wall-clock bounds are exercised at millisecond scale in this
+/// file.
+///
+/// The scanned text is sliced from the `run_session` signature to the next
+/// `pub async fn`, so the assertion cannot pass on a `from_config` call that
+/// lives somewhere else in the file (in `run_session_with_bounds` itself, or in
+/// the unit tests at the bottom of `src/ui/session.rs`).
+#[test]
+fn test_run_session_applies_the_bounds_derived_from_config() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui/session.rs"))
+        .expect("src/ui/session.rs must be readable");
+
+    let signature = "pub async fn run_session(";
+    let start = src
+        .find(signature)
+        .expect("the production `run_session` entry point must exist in src/ui/session.rs");
+    let tail = &src[start + signature.len()..];
+    let next = tail.find("pub async fn ").expect(
+        "the production `run_session` must be followed by the injectable \
+         `run_session_with_bounds` seam",
+    );
+    let body = &tail[..next];
+    let after = &tail[next..];
+    let excerpt: String = body.chars().take(300).collect();
+    let next_entry: String = after.chars().take(60).collect();
+
+    assert!(
+        body.contains("SessionBounds::from_config(cfg)"),
+        "`run_session` must apply the bounds derived from `cfg`, so a configured \
+         `manager_turn_hard_cap_secs` reaches the live loop; body starts: {excerpt:?}"
+    );
+    assert!(
+        !body.contains("SessionBounds::default()"),
+        "`run_session` must not run on the constant baseline — that silently drops \
+         the configured cap; body starts: {excerpt:?}"
+    );
+    assert!(
+        after.starts_with("pub async fn run_session_with_bounds("),
+        "the scanned slice must end exactly at the next entry point, so the \
+         assertions above cover the whole `run_session` body and nothing else; \
+         next entry point: {next_entry:?}"
+    );
+    assert!(
+        src.contains("pub async fn run_session_with_bounds("),
+        "the injectable bounds seam must stay public: the millisecond-sized \
+         wall-clock tests in this file drive the real loop through it"
     );
 }

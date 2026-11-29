@@ -122,6 +122,24 @@ pub use crate::session::manager_capture::LEGACY_TRANSCRIPT_FILE as TRANSCRIPT_FI
 static PLAN_MUTEX: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
 
+/// Take [`PLAN_MUTEX`] from a test whose assertions depend on the **in-memory**
+/// plan state ([`record_plan_start`] / [`clear_plan_start`]) rather than on the
+/// files on disk.
+///
+/// That state is process-global and is cleared from [`Plan::archive`] and
+/// [`Plan::cleanup_completed`], both of which hold `PLAN_MUTEX` for the whole
+/// call. libtest runs tests concurrently and CI never passes
+/// `--test-threads=1`, so a test that records the start time and reads it back
+/// is only deterministic while it holds the same lock: otherwise a concurrently
+/// finishing plan test clears the value between the record and the assertion.
+///
+/// Poisoning is swallowed on purpose, matching the other plan locks: one failed
+/// assertion must not cascade into every later plan test.
+#[cfg(test)]
+pub(crate) fn plan_state_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    PLAN_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 type PlanStartTime = (std::time::Instant, chrono::DateTime<chrono::Local>);
 
 static PLAN_STARTED_AT: std::sync::LazyLock<std::sync::RwLock<Option<PlanStartTime>>> =

@@ -25,6 +25,32 @@ pub const MIN_COMMAND_TIMEOUT_SECS: u64 = 1;
 /// see [`effective_command_timeout_secs`].
 pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 300;
 
+/// Default absolute wall-clock bound on one Manager turn, in seconds
+/// (`manager_turn_hard_cap_secs`).
+///
+/// Exactly today's hard-coded 10800 s (3 h), so an unset key changes nothing:
+/// it mirrors [`crate::manager::r#loop::TURN_HARD_CAP_SECS`], the constant this
+/// key replaces as the source of truth. The key exists because a delegation that
+/// legitimately needs longer than 3 h was previously unrunnable without a
+/// rebuild — the turn always died with
+/// `turn deadline: this turn exceeded its 10800s wall-clock bound`.
+pub const DEFAULT_MANAGER_TURN_HARD_CAP_SECS: u64 = 3 * 60 * 60;
+
+/// Inclusive lower bound of a valid Manager turn hard cap, in seconds.
+///
+/// The hard cap may never be configured below the fixed 600 s idle watchdog
+/// ([`crate::manager::r#loop::TURN_WATCHDOG_SECS`]): the watchdog stays the
+/// primary stall detector, so a hard cap below it would let a config typo kill
+/// every turn before the watchdog could ever fire.
+pub const MIN_MANAGER_TURN_HARD_CAP_SECS: u64 = 600;
+
+/// Inclusive upper bound of a valid Manager turn hard cap, in seconds (7 days).
+///
+/// The bound stays **finite** on purpose. There is deliberately no
+/// `0`-means-unlimited escape hatch: the whole point of the cap is that runaway
+/// work is eventually stopped, so "unlimited" is not a value this key can take.
+pub const MAX_MANAGER_TURN_HARD_CAP_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Default floor between throttled session commits
 /// (`session_commit_min_interval_ms`).
 pub const DEFAULT_SESSION_COMMIT_MIN_INTERVAL_MS: u64 = 250;
@@ -376,6 +402,21 @@ pub struct Config {
     /// clamped into it when read (see [`effective_command_timeout_secs`]).
     /// Default [`DEFAULT_COMMAND_TIMEOUT_SECS`] (60 s).
     pub command_timeout_secs: u64,
+    /// Absolute wall-clock bound on one Manager turn, in seconds.
+    ///
+    /// Documented valid range: [`MIN_MANAGER_TURN_HARD_CAP_SECS`]..=
+    /// [`MAX_MANAGER_TURN_HARD_CAP_SECS`] seconds (600..=604800); out-of-range
+    /// values are clamped into it when read (see
+    /// [`effective_manager_turn_hard_cap_secs`]). Default
+    /// [`DEFAULT_MANAGER_TURN_HARD_CAP_SECS`] (10800 s = 3 h, exactly the
+    /// previously hard-coded bound).
+    ///
+    /// This is the bound that ends a turn with
+    /// `turn deadline: this turn exceeded its ...s wall-clock bound`. It is
+    /// deliberately **separate** from the 600 s idle watchdog
+    /// ([`crate::manager::r#loop::TURN_WATCHDOG_SECS`]), which keeps detecting
+    /// stalls on its own; raising this key never weakens stall detection.
+    pub manager_turn_hard_cap_secs: u64,
     /// Disable the Landlock sandbox re-entry for harness commands.
     ///
     /// Default `false`: the sandbox is **on** and every command is re-entered
@@ -476,6 +517,7 @@ impl Default for Config {
             system_prompt_path: PathBuf::from("prompts/system.md"),
             preserve_thinking: true,
             command_timeout_secs: DEFAULT_COMMAND_TIMEOUT_SECS,
+            manager_turn_hard_cap_secs: DEFAULT_MANAGER_TURN_HARD_CAP_SECS,
             sandbox_disabled: false,
             sandbox_extra_readonly_paths: Vec::new(),
             max_repetition_threshold: 5,
@@ -629,6 +671,49 @@ pub fn effective_command_timeout_secs(requested: Option<u64>) -> u64 {
         }
         None => active_command_timeout_secs(),
     }
+}
+
+/// The absolute wall-clock bound applied to one Manager turn, in seconds.
+///
+/// This is the **single** clamp site for the key: a configured value outside
+/// [`MIN_MANAGER_TURN_HARD_CAP_SECS`]..=[`MAX_MANAGER_TURN_HARD_CAP_SECS`] is
+/// clamped into that range and the clamp is **logged** (requested → applied,
+/// with the key named) — it is never applied verbatim and never silently
+/// ignored.
+pub fn effective_manager_turn_hard_cap_secs(configured: u64) -> u64 {
+    let applied = configured.clamp(
+        MIN_MANAGER_TURN_HARD_CAP_SECS,
+        MAX_MANAGER_TURN_HARD_CAP_SECS,
+    );
+    if applied != configured {
+        tracing::warn!(
+            key = "manager_turn_hard_cap_secs",
+            requested = configured,
+            applied,
+            valid_range = format!(
+                "{}..={}",
+                MIN_MANAGER_TURN_HARD_CAP_SECS, MAX_MANAGER_TURN_HARD_CAP_SECS
+            ),
+            "configured manager turn hard cap is out of range; clamped ({}s -> {}s)",
+            configured,
+            applied
+        );
+    }
+    applied
+}
+
+/// The Manager turn hard cap (seconds) of the active config, clamped into the
+/// documented range [`MIN_MANAGER_TURN_HARD_CAP_SECS`]..=
+/// [`MAX_MANAGER_TURN_HARD_CAP_SECS`]; [`DEFAULT_MANAGER_TURN_HARD_CAP_SECS`]
+/// when no config is active.
+///
+/// This is what the specialist fix loop resolves against, so no delegated
+/// specialist can outlive the Manager turn that spawned it.
+pub fn active_manager_turn_hard_cap_secs() -> u64 {
+    let Some(cfg) = get_active() else {
+        return DEFAULT_MANAGER_TURN_HARD_CAP_SECS;
+    };
+    effective_manager_turn_hard_cap_secs(cfg.manager_turn_hard_cap_secs)
 }
 
 /// Config key that carries the default simultaneous-session cap, used verbatim
@@ -1049,6 +1134,7 @@ struct PartialConfig {
     pub system_prompt_path: Option<PathBuf>,
     pub preserve_thinking: Option<bool>,
     pub command_timeout_secs: Option<u64>,
+    pub manager_turn_hard_cap_secs: Option<u64>,
     pub sandbox_disabled: Option<bool>,
     /// Array-of-strings mirror using the `#[serde(default)]` + plain `Vec` idiom of
     /// `PartialOrchestrationConfig::mcp_servers`: an absent key yields an empty
@@ -1171,6 +1257,9 @@ fn merge(mut base: Config, partial: PartialConfig) -> Config {
     }
     if let Some(v) = partial.command_timeout_secs {
         base.command_timeout_secs = v;
+    }
+    if let Some(v) = partial.manager_turn_hard_cap_secs {
+        base.manager_turn_hard_cap_secs = v;
     }
     if let Some(v) = partial.sandbox_disabled {
         base.sandbox_disabled = v;
@@ -2849,6 +2938,190 @@ max_sessions = 4
         assert_eq!(
             effective_command_timeout_secs(Some(9999)),
             MAX_COMMAND_TIMEOUT_SECS
+        );
+    }
+
+    // ------------------------------------------- manager_turn_hard_cap_secs
+    //
+    // The absolute Manager turn bound used to be hard-coded (3 h), so a
+    // delegation that legitimately needed longer could not be run without a
+    // rebuild. The key is a flat scalar and follows the `command_timeout_secs`
+    // pattern exactly: default/min/max consts, a `PartialConfig` mirror, and one
+    // clamp-with-warning read seam.
+
+    /// The key parses out of a `marmel.toml` snippet and reaches `Config`.
+    #[test]
+    fn manager_turn_hard_cap_secs_parses_and_merges() {
+        let cfg = partial_from("manager_turn_hard_cap_secs = 14400\n");
+        assert_eq!(
+            cfg.manager_turn_hard_cap_secs, 14400,
+            "`manager_turn_hard_cap_secs` must parse and merge into Config"
+        );
+
+        // A realistic file: the key next to the knobs it lives beside must not
+        // disturb any of them.
+        let cfg = partial_from(
+            r#"
+                backend_url = "http://localhost:9000/v1"
+                command_timeout_secs = 90
+                manager_turn_hard_cap_secs = 21600
+
+                [monitoring]
+                enabled = true
+            "#,
+        );
+        assert_eq!(cfg.manager_turn_hard_cap_secs, 21600);
+        assert_eq!(cfg.command_timeout_secs, 90);
+        assert_eq!(cfg.backend_url, "http://localhost:9000/v1");
+    }
+
+    /// An absent key keeps the default, and that default is provably the
+    /// previously hard-coded bound — so an unset key changes nothing.
+    #[test]
+    fn manager_turn_hard_cap_secs_default_is_the_unchanged_hard_cap() {
+        assert_eq!(
+            Config::default().manager_turn_hard_cap_secs,
+            DEFAULT_MANAGER_TURN_HARD_CAP_SECS
+        );
+        assert_eq!(
+            DEFAULT_MANAGER_TURN_HARD_CAP_SECS,
+            crate::manager::r#loop::TURN_HARD_CAP_SECS,
+            "the default must equal today's hard-coded 10800 s bound"
+        );
+        assert_eq!(DEFAULT_MANAGER_TURN_HARD_CAP_SECS, 3 * 60 * 60);
+
+        for snippet in [
+            "",
+            "backend_url = \"http://localhost:9000/v1\"\n",
+            "command_timeout_secs = 90\n",
+        ] {
+            assert_eq!(
+                partial_from(snippet).manager_turn_hard_cap_secs,
+                DEFAULT_MANAGER_TURN_HARD_CAP_SECS,
+                "an absent `manager_turn_hard_cap_secs` must keep the default: {snippet:?}"
+            );
+        }
+    }
+
+    /// The hard cap may never be configured below the idle watchdog, which stays
+    /// the primary stall detector, and the range stays finite (no
+    /// `0`-means-unlimited escape hatch).
+    #[test]
+    fn manager_turn_hard_cap_secs_range_keeps_the_watchdog_primary_and_stays_finite() {
+        assert_eq!(
+            MIN_MANAGER_TURN_HARD_CAP_SECS,
+            crate::manager::r#loop::TURN_WATCHDOG_SECS,
+            "the floor must be the fixed 600 s idle watchdog"
+        );
+        assert_eq!(
+            effective_manager_turn_hard_cap_secs(MIN_MANAGER_TURN_HARD_CAP_SECS),
+            MIN_MANAGER_TURN_HARD_CAP_SECS,
+            "the floor must be a valid applied value, so the range is not empty"
+        );
+        assert_eq!(
+            effective_manager_turn_hard_cap_secs(MAX_MANAGER_TURN_HARD_CAP_SECS),
+            MAX_MANAGER_TURN_HARD_CAP_SECS,
+            "the ceiling must be a valid applied value, so the range is not empty"
+        );
+        assert_eq!(
+            MAX_MANAGER_TURN_HARD_CAP_SECS,
+            7 * 24 * 60 * 60,
+            "the upper bound is finite on purpose: 7 days, never unlimited"
+        );
+    }
+
+    /// Out-of-range values are clamped into the documented range instead of being
+    /// applied verbatim, and in-range values are applied verbatim.
+    #[test]
+    fn manager_turn_hard_cap_secs_out_of_range_is_clamped() {
+        for (configured, expected) in [
+            (0, MIN_MANAGER_TURN_HARD_CAP_SECS),
+            (1, MIN_MANAGER_TURN_HARD_CAP_SECS),
+            (599, MIN_MANAGER_TURN_HARD_CAP_SECS),
+            (
+                MAX_MANAGER_TURN_HARD_CAP_SECS + 1,
+                MAX_MANAGER_TURN_HARD_CAP_SECS,
+            ),
+            (u64::MAX, MAX_MANAGER_TURN_HARD_CAP_SECS),
+            (
+                DEFAULT_MANAGER_TURN_HARD_CAP_SECS,
+                DEFAULT_MANAGER_TURN_HARD_CAP_SECS,
+            ),
+            (14400, 14400),
+        ] {
+            let applied = effective_manager_turn_hard_cap_secs(configured);
+            assert_eq!(
+                applied, expected,
+                "`manager_turn_hard_cap_secs = {configured}` must apply as {expected} s"
+            );
+            assert!(
+                (MIN_MANAGER_TURN_HARD_CAP_SECS..=MAX_MANAGER_TURN_HARD_CAP_SECS)
+                    .contains(&applied),
+                "applied value left the documented range: {applied}"
+            );
+        }
+    }
+
+    /// No active config ⇒ the default bound, never a zero-length turn.
+    #[test]
+    fn active_manager_turn_hard_cap_secs_defaults_without_an_active_config() {
+        // "No active config" is process-global state: serialized with the other
+        // tests that read or write `ACTIVE_CONFIG`, and restored afterwards.
+        let _serial = sandbox_env_test_lock();
+        let previous = get_active();
+        clear_active();
+        let observed = active_manager_turn_hard_cap_secs();
+        match previous {
+            Some(cfg) => set_active(cfg),
+            None => clear_active(),
+        }
+        assert_eq!(
+            observed, DEFAULT_MANAGER_TURN_HARD_CAP_SECS,
+            "no active config must resolve to the default hard cap"
+        );
+        assert_eq!(
+            observed,
+            crate::manager::r#loop::TURN_HARD_CAP_SECS,
+            "the fallback is today's behaviour"
+        );
+    }
+
+    /// With a config installed the accessor resolves the configured value through
+    /// the single clamp site — so a `0` in the file cannot mean "unlimited".
+    #[test]
+    fn active_manager_turn_hard_cap_secs_resolves_the_configured_value() {
+        let cfg = partial_from("manager_turn_hard_cap_secs = 0\n");
+        assert_eq!(
+            cfg.manager_turn_hard_cap_secs, 0,
+            "parsing keeps the configured value verbatim; the read seam clamps it"
+        );
+
+        let _guard = ActiveConfigTestGuard::install(cfg);
+        assert_eq!(
+            active_manager_turn_hard_cap_secs(),
+            MIN_MANAGER_TURN_HARD_CAP_SECS,
+            "`0` must be clamped up to the 600 s floor, never treated as unlimited"
+        );
+    }
+
+    /// A valid configured value reaches the accessor verbatim. A separate test:
+    /// installing a second active config inside the test above would take the
+    /// process-global test lock a second time on one thread.
+    #[test]
+    fn active_manager_turn_hard_cap_secs_keeps_an_in_range_value() {
+        let _guard = ActiveConfigTestGuard::install(Config {
+            manager_turn_hard_cap_secs: 21600,
+            ..Config::default()
+        });
+        assert_eq!(
+            active_manager_turn_hard_cap_secs(),
+            21600,
+            "an in-range configured bound must be the applied one"
+        );
+        assert_eq!(
+            std::time::Duration::from_secs(active_manager_turn_hard_cap_secs()),
+            std::time::Duration::from_secs(6 * 60 * 60),
+            "the value handed to the turn deadline is the configured one"
         );
     }
 

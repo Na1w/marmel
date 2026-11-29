@@ -170,6 +170,12 @@ mod tests {
 
     #[test]
     fn test_plan_progress_summary_includes_plan_start_time() {
+        // The start time is process-global and `Plan::archive` /
+        // `Plan::cleanup_completed` clear it under `PLAN_MUTEX`. libtest runs
+        // tests concurrently, so hold that same lock across the record → render →
+        // clear window; otherwise a plan test finishing in parallel wipes the
+        // value between `record_plan_start` and the assertion below.
+        let _serial = crate::manager::phase::plan_state_test_lock();
         crate::manager::phase::record_plan_start();
         let plan =
             "- [ ] [t-summary-unique-101] First task\n- [x] [t-summary-unique-102] Second task\n";

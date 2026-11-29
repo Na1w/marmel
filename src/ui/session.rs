@@ -29,14 +29,20 @@ use std::time::Duration;
 /// Execution bounds applied to the live session loop: a failure budget and a
 /// wall-clock bound.
 ///
-/// Production always runs on [`SessionBounds::default()`]. The bounds are
-/// deliberately **config-independent**: they are a runaway safety net for the
-/// interactive loop, not a user-facing knob, and putting them in `marmel.toml`
-/// would let a bad config silently remove the only bound that exists.
+/// [`SessionBounds::from_config`] is what production runs on. Only the hard cap
+/// is a user-facing knob (`manager_turn_hard_cap_secs` in `marmel.toml`); it is
+/// resolved through [`crate::config::effective_manager_turn_hard_cap_secs`], so
+/// the single clamp site in `config.rs` owns the valid range and this type never
+/// re-implements it. The idle watchdog and the failure budget stay **fixed
+/// constants**: the watchdog is the primary stall detector, so a bad config must
+/// not be able to widen or remove it.
 ///
-/// The explicit variant exists because a 600 s watchdog and a 3 h hard cap
-/// cannot be exercised hermetically at their production values;
-/// `tests/test_ui_session.rs` drives the *real* loop with small ones.
+/// [`SessionBounds::default`] stays the pure-constant baseline. It exists as the
+/// hermetic seam — `tests/test_ui_session.rs` drives the *real* loop with
+/// millisecond-sized bounds, because a 600 s watchdog and a 3 h hard cap cannot
+/// be exercised at their production values — and it is kept equal to
+/// `from_config(&Config::default())`, so an unset config reproduces the constants
+/// in `src/manager/loop.rs` exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionBounds {
     /// Wall-clock watchdog: how long one turn may go with **no observable
@@ -47,6 +53,35 @@ pub struct SessionBounds {
     /// How many failures of the same task/tool call are tolerated inside one
     /// session before the loop escalates and then refuses to retry.
     pub failure_threshold: u32,
+}
+
+impl SessionBounds {
+    /// The bounds the production session runs on, derived from `cfg`.
+    ///
+    /// * `turn_idle` — [`crate::manager::r#loop::TURN_WATCHDOG_SECS`], read
+    ///   straight from the constant: the idle watchdog is deliberately **not**
+    ///   configurable. It is the primary stall detector, so it is the one bound
+    ///   no `marmel.toml` value may touch.
+    /// * `turn_hard_cap` — `cfg.manager_turn_hard_cap_secs` resolved through
+    ///   [`crate::config::effective_manager_turn_hard_cap_secs`], so the clamp
+    ///   and its `tracing::warn!` stay in their single site in `config.rs` and
+    ///   are not duplicated here.
+    /// * `failure_threshold` —
+    ///   [`crate::manager::r#loop::TASK_FAILURE_ESCALATION_THRESHOLD`], another
+    ///   fixed constant rather than a knob.
+    ///
+    /// With an unset `manager_turn_hard_cap_secs` this equals
+    /// [`SessionBounds::default`], which is what keeps an unconfigured session
+    /// bounded by exactly the constants in `src/manager/loop.rs`.
+    pub fn from_config(cfg: &Config) -> SessionBounds {
+        SessionBounds {
+            turn_idle: Duration::from_secs(crate::manager::r#loop::TURN_WATCHDOG_SECS),
+            turn_hard_cap: Duration::from_secs(
+                crate::config::effective_manager_turn_hard_cap_secs(cfg.manager_turn_hard_cap_secs),
+            ),
+            failure_threshold: crate::manager::r#loop::TASK_FAILURE_ESCALATION_THRESHOLD,
+        }
+    }
 }
 
 impl Default for SessionBounds {
@@ -1945,23 +1980,34 @@ fn duration_from_secs(secs: f64) -> Duration {
 }
 
 /// Drive a full interactive session, dispatching events to `renderer`.
-/// This is the production entry point: it applies [`SessionBounds::default()`]
-/// (turn cap, per-turn wall-clock watchdog + hard cap, repeated-failure budget).
+/// This is the production entry point: it resolves its execution bounds from
+/// `cfg` through [`SessionBounds::from_config`] — the Manager turn hard cap from
+/// `manager_turn_hard_cap_secs`, the per-turn idle watchdog and the
+/// repeated-failure budget from their fixed constants.
 pub async fn run_session(
     cfg: &Config,
     renderer: &mut dyn Renderer,
     initial: Option<String>,
     manager: Option<Arc<OrchestratorManager>>,
 ) -> Result<()> {
-    run_session_with_bounds(cfg, renderer, initial, manager, SessionBounds::default()).await
+    run_session_with_bounds(
+        cfg,
+        renderer,
+        initial,
+        manager,
+        SessionBounds::from_config(cfg),
+    )
+    .await
 }
 
 /// The live session loop with explicit execution bounds.
 ///
 /// Bounds are injected rather than read from [`Config`] so the wall-clock and
 /// failure-budget paths can be tested in milliseconds. `run_session` — the only
-/// production caller — passes the defaults, so the shipped binary is bounded by
-/// the constants in `src/manager/loop.rs` and nothing else.
+/// production caller — passes [`SessionBounds::from_config`], so the shipped
+/// binary is bounded by `manager_turn_hard_cap_secs` (clamped by `config.rs`)
+/// plus the fixed watchdog and failure-budget constants in
+/// `src/manager/loop.rs`.
 ///
 /// Signature-preserving wrapper over [`run_session_with_bounds_report`], which
 /// is where the machine-readable [`SessionStopReport`] is produced.
@@ -4790,5 +4836,133 @@ mod restored_subagent_row_tests {
         );
 
         workers::remove_worker_entry_for_test(&key);
+    }
+}
+
+#[cfg(test)]
+mod session_bounds_tests {
+    use super::{DeadlineKind, SessionBounds};
+    use crate::config::{Config, MAX_MANAGER_TURN_HARD_CAP_SECS, MIN_MANAGER_TURN_HARD_CAP_SECS};
+    use std::time::Duration;
+
+    /// The hard cap is a config knob now, but an **unset** one must still mean
+    /// exactly the constants the session ran on before it was configurable — so
+    /// `from_config` on a default `Config` has to reproduce `Default` field by
+    /// field, not merely look similar.
+    #[test]
+    fn from_config_of_a_default_config_is_the_constant_baseline() {
+        let derived = SessionBounds::from_config(&Config::default());
+        let baseline = SessionBounds::default();
+        assert_eq!(
+            derived.turn_idle, baseline.turn_idle,
+            "the idle watchdog is the constant, not a config value"
+        );
+        assert_eq!(
+            derived.turn_hard_cap, baseline.turn_hard_cap,
+            "an unset manager_turn_hard_cap_secs must reproduce TURN_HARD_CAP_SECS"
+        );
+        assert_eq!(
+            derived.failure_threshold, baseline.failure_threshold,
+            "the failure budget is not configurable either"
+        );
+        assert_eq!(
+            derived, baseline,
+            "the whole struct must match, not only the fields checked above"
+        );
+    }
+
+    /// The knob really reaches the live bounds: 12 h configured is 12 h applied,
+    /// and specifically **not** the 3 h default, which is the regression this
+    /// wiring exists to prevent (a config value silently ignored).
+    #[test]
+    fn a_configured_hard_cap_reaches_the_live_bounds() {
+        let cfg = Config {
+            manager_turn_hard_cap_secs: 43_200,
+            ..Config::default()
+        };
+
+        let bounds = SessionBounds::from_config(&cfg);
+        assert_eq!(
+            bounds.turn_hard_cap,
+            Duration::from_secs(43_200),
+            "the configured hard cap must be the bound the session runs on"
+        );
+        assert_ne!(
+            bounds.turn_hard_cap,
+            Duration::from_secs(10_800),
+            "the 3 h default must not survive a configured value"
+        );
+    }
+
+    /// Out-of-range values are clamped by `config.rs` — the single clamp site —
+    /// so `from_config` resolves to the documented bounds instead of carrying the
+    /// raw value into the watchdog, where `0` would tear every turn down at once.
+    #[test]
+    fn an_out_of_range_hard_cap_reaches_the_live_bounds_clamped() {
+        let below_floor = Config {
+            manager_turn_hard_cap_secs: 0,
+            ..Config::default()
+        };
+        assert_eq!(
+            SessionBounds::from_config(&below_floor).turn_hard_cap,
+            Duration::from_secs(MIN_MANAGER_TURN_HARD_CAP_SECS),
+            "a zero hard cap must resolve to the 600 s floor, never to 0 s"
+        );
+
+        let above_ceiling = Config {
+            manager_turn_hard_cap_secs: MAX_MANAGER_TURN_HARD_CAP_SECS + 1,
+            ..Config::default()
+        };
+        assert_eq!(
+            SessionBounds::from_config(&above_ceiling).turn_hard_cap,
+            Duration::from_secs(MAX_MANAGER_TURN_HARD_CAP_SECS),
+            "a value past the ceiling must resolve to the 7 day ceiling"
+        );
+    }
+
+    /// Only the hard cap is a knob. The idle watchdog is the primary stall
+    /// detector, so no config value — not even a huge hard cap — may widen it,
+    /// and the repeated-failure budget stays at its constant too.
+    #[test]
+    fn the_idle_watchdog_and_failure_budget_are_not_configurable() {
+        for configured in [
+            0,
+            MIN_MANAGER_TURN_HARD_CAP_SECS,
+            43_200,
+            MAX_MANAGER_TURN_HARD_CAP_SECS,
+        ] {
+            let cfg = Config {
+                manager_turn_hard_cap_secs: configured,
+                ..Config::default()
+            };
+            let bounds = SessionBounds::from_config(&cfg);
+            assert_eq!(
+                bounds.turn_idle,
+                Duration::from_secs(600),
+                "manager_turn_hard_cap_secs = {configured} must not move the idle watchdog"
+            );
+            assert_eq!(
+                bounds.failure_threshold, 2,
+                "manager_turn_hard_cap_secs = {configured} must not move the failure budget"
+            );
+        }
+    }
+
+    /// The bound the user actually sees: the hard-cap reason is built from the
+    /// *live* bounds, so a configured 12 h turn reports 43200 s and names the key
+    /// that raises it — while keeping the "in-flight work cancelled" wording the
+    /// operator relies on to know the work did not finish.
+    #[test]
+    fn the_hard_cap_reason_names_the_config_key_and_the_live_limit() {
+        let cfg = Config {
+            manager_turn_hard_cap_secs: 43_200,
+            ..Config::default()
+        };
+        let bounds = SessionBounds::from_config(&cfg);
+
+        let reason = DeadlineKind::HardCap.describe(bounds.turn_idle, bounds.turn_hard_cap);
+        assert!(reason.contains("43200s"), "{reason}");
+        assert!(reason.contains("manager_turn_hard_cap_secs"), "{reason}");
+        assert!(reason.contains("in-flight work cancelled"), "{reason}");
     }
 }
