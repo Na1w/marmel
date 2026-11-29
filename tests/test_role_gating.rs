@@ -159,10 +159,15 @@ async fn validator_forbidden_from_file_modification_and_execution_tools() {
     );
 }
 
-/// `create_plan` is Manager-only: even a wildcard-allowlist specialist
-/// (Generalist, namespace `*`) must be forbidden from authoring the plan.
+/// `create_plan` is Manager **and planner** only: even a wildcard-allowlist
+/// specialist (Generalist, namespace `*`) must be forbidden from authoring the plan.
+///
+/// The name used to say "Manager-only" because every specialist was refused; plan
+/// authorship was then deliberately widened to the planner role, whose registry entry
+/// names the tool (`harness::may_author_plan`), while the wildcard namespace still
+/// grants nothing — see `tests/test_planner_create_plan.rs`.
 #[test]
-fn create_plan_is_manager_only_even_for_wildcard_specialist() {
+fn create_plan_is_manager_and_planner_only_even_for_wildcard_specialist() {
     let tool = ToolInvocation {
         name: "create_plan".to_string(),
         arguments: serde_json::json!({}),
@@ -396,7 +401,8 @@ async fn test_prompt_based_tool_gating() {
 //    or prompt blueprint. For the verdict tool that is necessary but not
 //    sufficient: an allowlist is a per-role tool namespace and the Generalist
 //    namespace is the wildcard `*`, so a wildcard role "allows" `leave_verdict`
-//    — the same shape as `create_plan_is_manager_only_even_for_wildcard_specialist`.
+//    — the same shape as
+//    `create_plan_is_manager_and_planner_only_even_for_wildcard_specialist`.
 // 2. The agent-loop layer adds the identity rule: only the validator role may
 //    record a verdict for a deliverable — see
 //    [`marmennill::agents::runner::execution::may_record_verdict`]. A refusal
