@@ -18,6 +18,20 @@ fn config_for_backend(backend: &str) -> Config {
     }
 }
 
+/// Own the process-global bus registration for the whole session a test drives.
+///
+/// [`run_session`] installs `STATUS_SENDER`/`EVENT_SENDER` (`src/orchestrator/bus.rs`)
+/// — a single process-wide swap — so a session test that does not hold this lock
+/// steals the registration from the notice-layer round trips and from
+/// `orchestrator::tests::test_bus_hammer_concurrent_emitters`, all of which hold
+/// `TEST_NOTICE_MUTEX` for their whole run (the contract is documented in
+/// `orchestrator::tests` and `orchestrator::notice_tests`). Reusing that lock,
+/// rather than adding a second one, keeps "one owner of the registration at a
+/// time" a single ordering.
+async fn bus_owner_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    crate::orchestrator::notice::TEST_NOTICE_MUTEX.lock().await
+}
+
 fn completion_sse(text: &str) -> String {
     format!(
         "data: {}\n\ndata: [DONE]\n\n",
@@ -36,6 +50,7 @@ async fn test_ui_run_session_raw_single_turn() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    let _bus = bus_owner_lock().await;
     let calls = Arc::new(AtomicUsize::new(0));
 
     let server = MockServer::start().await;
@@ -100,6 +115,7 @@ async fn test_ui_run_session_executes_tool_calls() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    let _bus = bus_owner_lock().await;
     let calls = Arc::new(AtomicUsize::new(0));
 
     let server = MockServer::start().await;
@@ -1046,6 +1062,7 @@ async fn test_ui_run_session_executes_parallel_delegations() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    let _bus = bus_owner_lock().await;
     let calls = Arc::new(AtomicUsize::new(0));
 
     let server = MockServer::start().await;
@@ -2383,6 +2400,10 @@ async fn resume_without_a_bundle_sends_the_same_request_as_a_fresh_start() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        // The session installs the process-global bus senders; hold the same
+        // lock the notice-layer round trips and the bus hammer hold (see
+        // `bus_owner_lock`). Taken per run, released when `one_run` returns.
+        let _bus = bus_owner_lock().await;
         let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let server = MockServer::start().await;
         Mock::given(method("POST"))
