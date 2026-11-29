@@ -12,9 +12,17 @@
 //! Manager turn cap** (`manager_turn_hard_cap_secs`) by
 //! [`resolve_fix_loop_hard_cap_secs`], floored at [`FIX_LOOP_HARD_CAP_SECS`]: a
 //! raised Manager cap lengthens the loop instead of silently truncating it, and a
-//! lowered one is never outlived. The idle window is fed by observable progress
-//! (a completed tool call, an injected steering notice). The Manager turn bound
-//! [`crate::manager::r#loop::MAX_TURNS`] does not count these inner rounds.
+//! lowered one is never outlived. At the configured floor the two bounds meet:
+//! the resolved hard cap (599 s) sits just below the 600 s idle window, and
+//! [`crate::manager::r#loop::TurnWatchdog::expired_at`] evaluates the hard cap
+//! **before** the idle bound, so a run that is both idle and over-cap is reported
+//! as [`DeadlineKind::HardCap`] ("turn deadline") and the idle watchdog can never
+//! win there. That floor is the configurable minimum
+//! ([`crate::config::MIN_MANAGER_TURN_HARD_CAP_SECS`] = 600 s), so the shadowing
+//! is reachable only with the smallest allowed Manager cap. The idle window is
+//! fed by observable progress (a completed tool call, an injected steering
+//! notice). The Manager turn bound [`crate::manager::r#loop::MAX_TURNS`] does not
+//! count these inner rounds.
 //! Hitting either bound returns
 //! [`FixLoopResult::Exhausted`] with an explicit reason — never a silent success.
 //! Fail closed on a missing verdict: after the three verdict reminders, a
@@ -102,6 +110,11 @@ pub fn repetition_intervention_fallback() -> String {
 /// Idle bound of one fix-loop run, i.e. how long it may go with **no observable
 /// progress** before it is torn down. Reuses the crate's turn-watchdog bound
 /// ([`TURN_WATCHDOG_SECS`]) so there is exactly one wall-clock vocabulary.
+///
+/// This window is shadowed at the smallest allowed Manager cap: the resolved hard
+/// cap is then 599 s, i.e. below this bound, and
+/// [`crate::manager::r#loop::TurnWatchdog::expired_at`] reports the hard cap
+/// first — see [`FIX_LOOP_HARD_CAP_SECS`] for the exact interaction.
 pub const FIX_LOOP_IDLE_LIMIT_SECS: u64 = TURN_WATCHDOG_SECS;
 
 /// **Floor and default** of the absolute wall-clock bound of one fix-loop run,
@@ -114,6 +127,14 @@ pub const FIX_LOOP_IDLE_LIMIT_SECS: u64 = TURN_WATCHDOG_SECS;
 /// [`TURN_HARD_CAP_SECS`]) divided by six, clamped to this floor and kept
 /// strictly inside the Manager cap. At the default Manager cap the resolved value
 /// is exactly this constant (10800 / 6 = 1800), so an unset key changes nothing.
+///
+/// **Floor/watchdog shadowing.** At the smallest allowed Manager cap
+/// ([`crate::config::MIN_MANAGER_TURN_HARD_CAP_SECS`] = 600 s) the resolved bound
+/// is 599 s, i.e. just below [`FIX_LOOP_IDLE_LIMIT_SECS`] (600 s), and
+/// [`crate::manager::r#loop::TurnWatchdog::expired_at`] evaluates the hard cap
+/// **before** the idle bound. A run that is both idle and over-cap is therefore
+/// reported as [`DeadlineKind::HardCap`] ("turn deadline") and the 600 s idle
+/// watchdog can never win at that floor.
 pub const FIX_LOOP_HARD_CAP_SECS: u64 = 30 * 60;
 
 /// The Manager turn hard cap the enclosing turn actually runs under, in seconds.
@@ -127,6 +148,14 @@ pub const FIX_LOOP_HARD_CAP_SECS: u64 = 30 * 60;
 ///
 /// Read only by [`FixLoopBounds::new`]; [`FixLoopBounds::at`] stays the fully
 /// injectable seam and never touches process-global config.
+///
+/// **Install-once assumption.** This reads the **process-global** active config,
+/// while the enclosing turn's own cap is a snapshot of the `Config` handed to
+/// [`crate::ui::session::SessionBounds::from_config`]. The two agree because the
+/// config is installed exactly once at startup ([`crate::config::set_active`])
+/// and never swapped afterwards. A future config *reload* must therefore
+/// re-install the active config; otherwise the fix loop would resolve its hard
+/// cap against a different Manager cap than the turn that drives it.
 fn effective_manager_cap_secs() -> u64 {
     crate::config::active_manager_turn_hard_cap_secs()
 }
@@ -154,13 +183,19 @@ fn effective_manager_cap_secs() -> u64 {
 ///   starve the fix loop of all its budget: the loop always gets at least 30 min
 ///   of its own, which is the pre-existing behaviour for every cap up to 10800 s.
 /// - **`.min(manager_cap_secs - 1)` — the invariant.** The fix loop "can never
-///   outlive the turn that drives it" for **every** input, not just for the
-///   default: the resolved bound stays strictly below the Manager cap even when the
-///   floor would otherwise exceed it (e.g. 600 → 599). `saturating_sub` keeps the
-///   subtraction defined at `0`.
+///   outlive the turn that drives it" for every **effective** Manager cap, i.e.
+///   for every `manager_cap_secs >= 2`: the resolved bound stays strictly below the
+///   Manager cap even when the floor would otherwise exceed it (e.g. 600 → 599).
+///   `saturating_sub` keeps the subtraction defined at `0`.
 /// - **`.max(1)` — totality.** The result is never `0`, so a degenerate
 ///   `manager_cap_secs` of `0` or `1` cannot produce an already-expired deadline
-///   (`0`) and the whole function stays total.
+///   (`0`) and the whole function stays total. Those two inputs are the only
+///   saturation points at which the invariant above does **not** hold (`0 → 1`
+///   exceeds the cap, `1 → 1` equals it), and neither is reachable in production:
+///   [`crate::config::effective_manager_turn_hard_cap_secs`] clamps the effective
+///   cap to at least [`crate::config::MIN_MANAGER_TURN_HARD_CAP_SECS`], so the
+///   argument is always `>= 600` in practice and `0`/`1` merely saturate to `1` to
+///   keep the function total for every `u64`.
 ///
 /// Boundary values (computed by this exact expression):
 ///
@@ -214,6 +249,11 @@ impl FixLoopBounds {
     /// legitimate validator work at the old constant, and a lowered one must not be
     /// outlived. [`FixLoopBounds::at`] stays the fully injectable test seam and
     /// never reads config.
+    ///
+    /// The cap is read from the **process-global** active config (see
+    /// `effective_manager_cap_secs` for the install-once assumption this relies
+    /// on); the enclosing turn's own bound is instead a snapshot of the `Config`
+    /// passed to [`crate::ui::session::SessionBounds::from_config`].
     pub fn new(max_rounds: usize) -> Self {
         Self::at(
             std::time::Instant::now(),
