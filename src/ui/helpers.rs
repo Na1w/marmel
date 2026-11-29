@@ -348,7 +348,23 @@ pub(crate) fn handle_reset_command(
     }
 }
 
+/// The category a failed LLM turn is reported under: a short, stable label for
+/// the UI status line, never a description of the cause.
+///
+/// A **provider-filtered** reply is recognised first and **by type**: the backend
+/// answered and reported `finish_reason: "content_filter"`
+/// ([`crate::llm::client::ChatError::Filtered`]), which is a terminal reply rather
+/// than a transport failure. Its label is therefore the reason the error carries
+/// (`content_filter`), not the text-matched `"unknown"` bucket — an `"unknown"`
+/// label would report a fully-explained, terminal reply as an unexplained backend
+/// failure and invite a retry that the classification forbids.
 pub(crate) fn classify_llm_error(e: &anyhow::Error) -> &'static str {
+    if matches!(
+        e.downcast_ref::<crate::llm::client::ChatError>(),
+        Some(crate::llm::client::ChatError::Filtered { .. })
+    ) {
+        return "content_filter";
+    }
     let msg = format!("{e:#}").to_lowercase();
     if msg.contains("http") || msg.contains("status") || msg.contains("503") || msg.contains("429")
     {
@@ -3356,5 +3372,29 @@ mod tests {
             !ctx.should_compact(),
             "first visible turn ({tokens} tokens) must not exceed compaction threshold ({threshold} tokens)"
         );
+    }
+
+    /// A provider-filtered reply must be classified by the reason it carries, not
+    /// by text matching: falling through to `"unknown"` would report a terminal,
+    /// fully-explained reply as an unexplained backend failure.
+    #[test]
+    fn test_classify_llm_error_names_a_filtered_reply_by_its_finish_reason() {
+        let filtered = anyhow::Error::new(crate::llm::client::ChatError::Filtered {
+            finish_reason: "content_filter".to_string(),
+            reply: Box::default(),
+        });
+        assert_eq!(classify_llm_error(&filtered), "content_filter");
+        // The session loop sees the error wrapped in context, and `downcast_ref`
+        // walks the whole chain, so the type check must still find it there.
+        assert_eq!(
+            classify_llm_error(&filtered.context("manager turn failed")),
+            "content_filter"
+        );
+        // Every other failure keeps the classification it had before.
+        assert_eq!(
+            classify_llm_error(&anyhow::anyhow!("transport error: connection reset")),
+            "connectivity"
+        );
+        assert_eq!(classify_llm_error(&anyhow::anyhow!("boom")), "unknown");
     }
 }
